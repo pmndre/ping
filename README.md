@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img src="docs/images/logo-light.svg" alt="ping" width="360">
+    <img src="docs/images/logo-light.svg" alt="ping" width="320">
   </picture>
 </h1>
 
