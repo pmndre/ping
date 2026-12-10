@@ -1,0 +1,57 @@
+{
+  "name": "@pmndre/ping",
+  "version": "0.1.0",
+  "description": "Minimal cross-platform local AI daemon that auto-downloads and serves tiny Qwen4-35B-A3B",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pmndre/ping.git"
+  },
+  "homepage": "https://github.com/pmndre/ping#readme",
+  "bugs": {
+    "url": "https://github.com/pmndre/ping/issues"
+  },
+  "keywords": [
+    "qwen4",
+    "local-ai",
+    "llm",
+    "daemon",
+    "openai",
+    "lookatmyquant",
+    "llama.cpp",
+    "pine"
+  ],
+  "bin": {
+    "pingd": "dist/cli.js"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/chmod.mjs",
+    "check": "tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "prepublishOnly": "npm run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

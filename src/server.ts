@@ -1,0 +1,613 @@
+import fs from "node:fs";
+import http from "node:http";
+import { selectPlan } from "./catalog.js";
+import { isModelCached, pullHfModel } from "./download.js";
+import { buildLamqLaunchSpec, ensureLamqRuntime } from "./engine-lamq.js";
+import { buildLlamaLaunchSpec, ensureLlamaRuntime } from "./engine-llama.js";
+import { probeHardware } from "./hardware.js";
+import { ensureDir, resolveModelDir, resolvePingPaths } from "./paths.js";
+import { buildPineModelsConfig } from "./pine-config.js";
+import { BackendSupervisor } from "./supervisor.js";
+import { renderWebDashboardHtml } from "./ui.js";
+import {
+  type BackendLaunchSpec,
+  type DaemonPhase,
+  DEFAULT_HOST,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PORT,
+  type ExecutionPlan,
+  type HardwareProfile,
+  PACKAGE_VERSION,
+  type PingStatus,
+  type ServeOptions,
+  type TransferProgress,
+} from "./types.js";
+
+export interface PingServerHooks {
+  /** Override preparation pipeline in tests (bypasses real downloads/bootstraps). */
+  prepareBackend?: (ctx: {
+    setPhase: (phase: DaemonPhase, detail?: string) => void;
+    setProgress: (progress?: TransferProgress) => void;
+  }) => Promise<{
+    plan: ExecutionPlan;
+    hardware: HardwareProfile;
+    buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
+  }>;
+  onStatus?: (status: PingStatus) => void;
+  onLog?: (line: string) => void;
+}
+
+const QWEN4_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function writeJson(res: http.ServerResponse, code: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(code, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
+  });
+  res.end(body);
+}
+
+/**
+ * Self-contained local HTTP daemon that exposes:
+ * - OpenAI-compatible `/v1/chat/completions`, `/v1/models`, `/v1/messages`, `/v1/responses`
+ * - Pine-compatible `/props` (synthesized for LAMQ, forwarded/enriched for llama-server)
+ * - `/health` (200 when ready/idle, 503 while bootstrapping/downloading/loading)
+ * - `/ping/status` & `/ping/events` (SSE) for real-time onboarding progress in Pine
+ */
+export class PingServer {
+  private readonly opts: ServeOptions;
+  private readonly hooks: PingServerHooks;
+  private readonly host: string;
+  private port: number;
+  private readonly modelId: string;
+  private readonly startedAt = new Date().toISOString();
+  private server: http.Server | null = null;
+  private supervisor: BackendSupervisor | null = null;
+  private plan: ExecutionPlan | null = null;
+  private hardware: HardwareProfile | null = null;
+  private phase: DaemonPhase = "starting";
+  private readyAt: string | undefined;
+  private lastError: string | undefined;
+  private progress: TransferProgress | undefined;
+  private readonly sseClients = new Set<http.ServerResponse>();
+  private readonly abortController = new AbortController();
+  private initPromise: Promise<void> | null = null;
+
+  constructor(opts: ServeOptions = {}, hooks: PingServerHooks = {}) {
+    this.opts = opts;
+    this.hooks = hooks;
+    this.host = opts.host ?? DEFAULT_HOST;
+    this.port = opts.port ?? DEFAULT_PORT;
+    this.modelId = opts.modelId ?? DEFAULT_MODEL_ID;
+  }
+
+  getStatus(): PingStatus {
+    const ready = this.phase === "ready" || this.phase === "idle";
+    return {
+      ok: this.phase !== "error" && this.phase !== "stopping",
+      ready,
+      phase: this.phase,
+      version: PACKAGE_VERSION,
+      pid: process.pid,
+      host: this.host,
+      port: this.port,
+      url: `http://${this.host}:${this.port}`,
+      modelId: this.modelId,
+      engine: this.plan?.engine,
+      device: this.plan?.device,
+      tier: this.plan?.tier,
+      repo: this.plan?.model.repo,
+      label: this.plan?.model.label,
+      context: this.plan?.context,
+      peakRamGb: this.plan?.model.peakRamGb,
+      diskGb: this.plan?.model.diskGb,
+      startedAt: this.startedAt,
+      readyAt: this.readyAt,
+      restarts: this.supervisor?.restarts ?? 0,
+      lastError: this.lastError,
+      progress: this.progress,
+      hardware: this.hardware ?? undefined,
+    };
+  }
+
+  private emitStatus(): void {
+    const status = this.getStatus();
+    this.hooks.onStatus?.(status);
+    const data = `event: status\ndata: ${JSON.stringify(status)}\n\n`;
+    for (const client of this.sseClients) {
+      try {
+        client.write(data);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+  }
+
+  private setPhase(phase: DaemonPhase, errorOrDetail?: string): void {
+    this.phase = phase;
+    if (phase === "ready" && !this.readyAt) {
+      this.readyAt = new Date().toISOString();
+    }
+    if (phase === "error") {
+      this.lastError = errorOrDetail;
+    } else if (phase === "ready" || phase === "idle") {
+      this.lastError = undefined;
+      this.progress = undefined;
+    }
+    this.emitStatus();
+  }
+
+  private setProgress(progress?: TransferProgress): void {
+    this.progress = progress;
+    this.emitStatus();
+  }
+
+  /** Bind the HTTP listener immediately, then bootstrap/download/launch the backend. */
+  async start(): Promise<{ url: string; port: number; ready: Promise<void> }> {
+    this.server = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    // Allow long-running streaming completions without premature socket timeouts.
+    this.server.requestTimeout = 0;
+    this.server.headersTimeout = 60_000;
+    this.server.keepAliveTimeout = 65_000;
+
+    await new Promise<void>((resolve, reject) => {
+      this.server!.once("error", reject);
+      this.server!.listen(this.port, this.host, () => {
+        this.server!.off("error", reject);
+        const addr = this.server!.address();
+        if (addr && typeof addr !== "string") {
+          this.port = addr.port;
+        }
+        resolve();
+      });
+    });
+
+    this.initPromise = this.initialize().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.hooks.onLog?.(`fatal: ${msg}`);
+      this.setPhase("error", msg);
+    });
+
+    return {
+      url: `http://${this.host}:${this.port}`,
+      port: this.port,
+      ready: this.initPromise,
+    };
+  }
+
+  private async initialize(): Promise<void> {
+    let buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
+
+    if (this.hooks.prepareBackend) {
+      const prepared = await this.hooks.prepareBackend({
+        setPhase: (p, d) => this.setPhase(p, d),
+        setProgress: (pr) => this.setProgress(pr),
+      });
+      this.plan = prepared.plan;
+      this.hardware = prepared.hardware;
+      buildLaunchSpec = prepared.buildLaunchSpec;
+    } else {
+      const prepared = await this.prepareDefaultBackend();
+      this.plan = prepared.plan;
+      this.hardware = prepared.hardware;
+      buildLaunchSpec = prepared.buildLaunchSpec;
+    }
+
+    const idleTimeoutMs = (this.opts.idleTimeoutMin ?? 0) > 0
+      ? (this.opts.idleTimeoutMin ?? 0) * 60_000
+      : 0;
+
+    this.supervisor = new BackendSupervisor({
+      buildLaunchSpec,
+      idleTimeoutMs,
+      onStateChange: (state, detail) => {
+        this.setPhase(state, detail);
+      },
+      onLog: (_stream, line) => {
+        this.hooks.onLog?.(line);
+      },
+    });
+
+    await this.supervisor.ensureRunning();
+  }
+
+  private async prepareDefaultBackend(): Promise<{
+    plan: ExecutionPlan;
+    hardware: HardwareProfile;
+    buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
+  }> {
+    const paths = resolvePingPaths(this.opts.home);
+    ensureDir(paths.home);
+    ensureDir(paths.modelsDir);
+    ensureDir(paths.cacheDir);
+
+    this.setPhase("probing");
+    const hardware = await probeHardware(paths.home);
+    this.hardware = hardware;
+
+    let plan = selectPlan({
+      hardware,
+      engine: this.opts.engine,
+      tier: this.opts.tier,
+      context: this.opts.context,
+      routerMode: this.opts.routerMode,
+    });
+    this.plan = plan;
+    this.hooks.onLog?.(`hardware: ${hardware.platform}/${hardware.arch}, ${hardware.totalRamGb} GB RAM, GPU=${hardware.gpu.name}`);
+    this.hooks.onLog?.(`plan: ${plan.engine} (${plan.device}) -> ${plan.model.label} [${plan.reason}]`);
+    this.emitStatus();
+
+    let runtimeBin: string;
+
+    this.setPhase("bootstrapping");
+    if (plan.engine === "lamq") {
+      try {
+        runtimeBin = await ensureLamqRuntime({
+          paths,
+          device: plan.device === "cuda" ? "cuda" : "mlx",
+          onProgress: (p) => this.setProgress(p),
+          onLog: (line) => this.hooks.onLog?.(line),
+          signal: this.abortController.signal,
+        });
+      } catch (err) {
+        if (!plan.allowFallback) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.hooks.onLog?.(`LookAtMyQuant bootstrap failed (${msg}); falling back to llama.cpp`);
+        plan = selectPlan({
+          hardware,
+          engine: "llama",
+          tier: this.opts.tier,
+          context: this.opts.context,
+        });
+        this.plan = plan;
+        this.emitStatus();
+        runtimeBin = await ensureLlamaRuntime({
+          paths,
+          hardware,
+          device: plan.device,
+          onProgress: (p) => this.setProgress(p),
+          signal: this.abortController.signal,
+        });
+      }
+    } else {
+      runtimeBin = await ensureLlamaRuntime({
+        paths,
+        hardware,
+        device: plan.device,
+        onProgress: (p) => this.setProgress(p),
+        signal: this.abortController.signal,
+      });
+    }
+
+    const modelDir = resolveModelDir(paths, plan.model.repo, plan.model.subpath);
+    const cached = isModelCached(modelDir);
+
+    if (this.opts.offline && !cached) {
+      throw new Error(`Model ${plan.model.repo} is not cached in ${modelDir} and --offline was set`);
+    }
+
+    if (!this.opts.offline) {
+      this.setPhase("downloading");
+      await pullHfModel({
+        repo: plan.model.repo,
+        subpath: plan.model.subpath,
+        destDir: modelDir,
+        signal: this.abortController.signal,
+        onProgress: (p) => this.setProgress(p),
+      });
+    }
+
+    this.setProgress(undefined);
+    this.setPhase("loading");
+
+    const finalPlan = plan;
+    const finalBin = runtimeBin;
+    const modelId = this.modelId;
+
+    const buildLaunchSpec = (internalPort: number): BackendLaunchSpec => {
+      if (finalPlan.engine === "lamq") {
+        return buildLamqLaunchSpec({
+          lamqBin: finalBin,
+          modelDir,
+          modelId,
+          plan: finalPlan,
+          internalPort,
+          offline: this.opts.offline,
+        });
+      }
+      return buildLlamaLaunchSpec({
+        llamaBin: finalBin,
+        modelDir,
+        modelId,
+        plan: finalPlan,
+        hardware,
+        internalPort,
+      });
+    };
+
+    return { plan: finalPlan, hardware, buildLaunchSpec };
+  }
+
+  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url || "/", `http://${this.host}:${this.port}`);
+    const pathname = url.pathname;
+    const method = (req.method || "GET").toUpperCase();
+
+    // CORS headers for local web / Pine desktop clients.
+    res.setHeader("access-control-allow-origin", "*");
+    res.setHeader("access-control-allow-headers", "authorization, content-type, x-api-key, anthropic-version");
+    res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
+    if (method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (pathname === "/" && method === "GET") {
+      const html = renderWebDashboardHtml();
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-length": Buffer.byteLength(html),
+        "cache-control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+
+    if (pathname === "/ping/status" && method === "GET") {
+      writeJson(res, 200, this.getStatus());
+      return;
+    }
+
+    if (pathname === "/ping/pine-config" && method === "GET") {
+      writeJson(
+        res,
+        200,
+        buildPineModelsConfig({
+          host: this.host,
+          port: this.port,
+          modelId: this.modelId,
+          contextWindow: this.plan?.context ?? 32768,
+        }),
+      );
+      return;
+    }
+
+    if (pathname === "/ping/events" && method === "GET") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+      });
+      this.sseClients.add(res);
+      res.write(`event: status\ndata: ${JSON.stringify(this.getStatus())}\n\n`);
+      const keepalive = setInterval(() => {
+        try { res.write(": keepalive\n\n"); } catch {}
+      }, 15_000);
+      keepalive.unref();
+      req.on("close", () => {
+        clearInterval(keepalive);
+        this.sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (pathname === "/health" && method === "GET") {
+      const status = this.getStatus();
+      if (status.ready) {
+        writeJson(res, 200, { status: "ok", phase: status.phase, model: this.modelId });
+      } else {
+        writeJson(res, 503, {
+          status: status.phase === "error" ? "error" : "loading",
+          phase: status.phase,
+          progress: status.progress,
+          error: status.lastError,
+        });
+      }
+      return;
+    }
+
+    if (pathname === "/v1/models" && method === "GET") {
+      const state = this.phase === "ready" ? "loaded" : this.phase === "idle" ? "unloaded" : "loading";
+      const ctx = this.plan?.context ?? 32768;
+      writeJson(res, 200, {
+        object: "list",
+        data: [
+          {
+            id: this.modelId,
+            object: "model",
+            created: Math.floor(Date.parse(this.startedAt) / 1000),
+            owned_by: "pmndre-ping",
+            max_model_len: ctx,
+            context_length: ctx,
+            meta: {
+              title: this.plan?.model.label ?? "Qwen4-35B-A3B",
+              state,
+              engine: this.plan?.engine ?? "auto",
+              tier: this.plan?.tier ?? "auto",
+            },
+          },
+        ],
+      });
+      return;
+    }
+
+    if (pathname === "/props" && method === "GET") {
+      const spec = this.supervisor?.currentSpec;
+      if (spec?.hasNativeProps && this.supervisor?.isReady) {
+        try {
+          const upstream = await fetch(`http://127.0.0.1:${spec.internalPort}/props`, {
+            signal: AbortSignal.timeout(3000),
+          });
+          if (upstream.ok) {
+            const body = await upstream.json();
+            writeJson(res, 200, body);
+            return;
+          }
+        } catch {
+          // Fall through to synthesized props.
+        }
+      }
+      writeJson(res, 200, {
+        default_generation_settings: {
+          n_ctx: this.plan?.context ?? 32768,
+        },
+        modalities: {
+          vision: false,
+        },
+        chat_template_caps: {
+          supports_reasoning_effort: true,
+          reasoning_effort_levels: [...QWEN4_EFFORTS],
+        },
+      });
+      return;
+    }
+
+    // All inference routes proxy to the supervised backend.
+    if (pathname.startsWith("/v1/")) {
+      await this.proxyToBackend(req, res, pathname + url.search);
+      return;
+    }
+
+    writeJson(res, 404, { error: { message: `Not found: ${method} ${pathname}`, type: "not_found" } });
+  }
+
+  private async proxyToBackend(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    targetPath: string,
+  ): Promise<void> {
+    if (!this.supervisor) {
+      writeJson(res, 503, {
+        error: {
+          message: this.lastError
+            ? `ping failed to start: ${this.lastError}`
+            : `ping is still ${this.phase} (watch /ping/status)`,
+          type: "server_not_ready",
+          phase: this.phase,
+        },
+      });
+      return;
+    }
+
+    let spec: BackendLaunchSpec;
+    try {
+      spec = await this.supervisor.ensureRunning();
+    } catch (err) {
+      writeJson(res, 503, {
+        error: {
+          message: `Backend unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          type: "backend_unavailable",
+        },
+      });
+      return;
+    }
+
+    this.supervisor.beginRequest();
+    let ended = false;
+    const finish = () => {
+      if (!ended) {
+        ended = true;
+        this.supervisor?.endRequest();
+      }
+    };
+
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    delete headers.host;
+    delete headers.connection;
+
+    const upstreamReq = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: spec.internalPort,
+        path: targetPath,
+        method: req.method,
+        headers,
+      },
+      (upstreamRes) => {
+        const resHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
+        resHeaders["access-control-allow-origin"] = "*";
+        res.writeHead(upstreamRes.statusCode ?? 502, resHeaders);
+        upstreamRes.pipe(res);
+        upstreamRes.on("end", finish);
+        upstreamRes.on("error", () => {
+          finish();
+          if (!res.writableEnded) res.end();
+        });
+      },
+    );
+
+    upstreamReq.on("error", (err) => {
+      finish();
+      if (!res.headersSent) {
+        writeJson(res, 502, {
+          error: {
+            message: `Upstream inference error: ${err.message}`,
+            type: "bad_gateway",
+          },
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+
+    // Propagate client disconnect immediately so GPU stops generating.
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        upstreamReq.destroy();
+      }
+      finish();
+    });
+
+    req.pipe(upstreamReq);
+  }
+
+  async stop(): Promise<void> {
+    this.setPhase("stopping");
+    this.abortController.abort(new Error("Daemon stopping"));
+
+    for (const client of this.sseClients) {
+      try { client.end(); } catch {}
+    }
+    this.sseClients.clear();
+
+    if (this.supervisor) {
+      await this.supervisor.stop();
+      this.supervisor = null;
+    }
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }
+}
+
+export function writePidState(
+  pidFile: string,
+  stateFile: string,
+  status: Pick<PingStatus, "pid" | "host" | "port" | "url" | "modelId" | "startedAt">,
+): void {
+  fs.writeFileSync(pidFile, `${status.pid}\n`);
+  fs.writeFileSync(stateFile, JSON.stringify(status, null, 2));
+}
+
+export function clearPidState(pidFile: string, stateFile: string, expectedPid: number): void {
+  try {
+    const raw = fs.readFileSync(pidFile, "utf8").trim();
+    if (Number(raw) === expectedPid) {
+      fs.unlinkSync(pidFile);
+    }
+  } catch {}
+  try {
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as { pid?: number };
+    if (state.pid === expectedPid) {
+      fs.unlinkSync(stateFile);
+    }
+  } catch {}
+}
