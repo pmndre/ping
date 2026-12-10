@@ -55,7 +55,61 @@ export function formatEta(sec: number | null): string {
   return `${m}m${String(s).padStart(2, "0")}s`;
 }
 
+const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_RE, "");
+}
+
+/**
+ * Clip a string containing ANSI SGR sequences to at most `maxCols` visible
+ * characters so a line can never soft-wrap in the terminal.
+ */
+export function clipAnsi(text: string, maxCols: number): string {
+  if (maxCols <= 0) return "";
+  if (stripAnsi(text).length <= maxCols) return text;
+
+  const limit = maxCols > 1 ? maxCols - 1 : maxCols;
+  let visible = 0;
+  let out = "";
+  let i = 0;
+  let sawAnsi = false;
+
+  while (i < text.length && visible < limit) {
+    if (text[i] === "\x1b" && text[i + 1] === "[") {
+      const end = text.indexOf("m", i + 2);
+      if (end !== -1) {
+        out += text.slice(i, end + 1);
+        sawAnsi = true;
+        i = end + 1;
+        continue;
+      }
+    }
+    const cp = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    out += ch;
+    visible += 1;
+    i += ch.length;
+  }
+
+  if (maxCols > 1) out += "…";
+  if (sawAnsi) out += "\x1b[0m";
+  return out;
+}
+
+function isAnimatedPhase(phase: DaemonPhase): boolean {
+  return (
+    phase === "starting" ||
+    phase === "probing" ||
+    phase === "bootstrapping" ||
+    phase === "downloading" ||
+    phase === "loading" ||
+    phase === "restarting"
+  );
+}
+
 function truncateMiddle(text: string, maxLen: number): string {
+  if (maxLen <= 0) return "";
   if (text.length <= maxLen) return text;
   if (maxLen <= 5) return text.slice(0, maxLen);
   const head = Math.ceil((maxLen - 1) / 2);
@@ -107,21 +161,43 @@ export class TerminalUI {
   }
 
   start(): void {
-    if (!this.isTty || this.timer) return;
+    if (!this.isTty || this.timer || this.closed) return;
     this.stream.write("\x1b[?25l"); // hide cursor
+    this.startTimer();
+  }
+
+  private startTimer(): void {
+    if (!this.isTty || this.timer || this.closed) return;
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPINNER.length;
       if (this.lastStatus && !this.closed) {
+        if (!isAnimatedPhase(this.lastStatus.phase)) {
+          this.stopTimer();
+          return;
+        }
         this.renderTty(this.lastStatus);
       }
     }, 90);
     this.timer.unref();
   }
 
+  private stopTimer(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
   update(status: PingStatus): void {
     this.lastStatus = status;
     if (this.isTty) {
-      if (!this.timer && !this.closed) this.start();
+      if (!this.closed) {
+        if (isAnimatedPhase(status.phase)) {
+          if (!this.timer) this.start();
+        } else {
+          this.stopTimer();
+        }
+      }
       this.renderTty(status);
       return;
     }
@@ -173,7 +249,9 @@ export class TerminalUI {
 
   private renderTty(status: PingStatus): void {
     const c = ansi(this.colored);
-    const cols = Math.max(54, Math.min(92, this.stream.columns || 76));
+    // Keep strictly below terminal width (-1 avoids right-margin pending wrap).
+    const maxCols = Math.max(24, (this.stream.columns || 80) - 1);
+    const contentCols = Math.min(96, maxCols);
     const spin = c.cyan(SPINNER[this.frame]!);
     const phaseIdx = PHASE_ORDER[status.phase] ?? 0;
 
@@ -198,6 +276,7 @@ export class TerminalUI {
       return c.gray("○");
     };
 
+    const fieldWidth = Math.max(12, contentCols - 16);
     const hwText = status.hardware
       ? `${status.hardware.gpu.name} · ${status.hardware.totalRamGb} GB RAM · ${status.hardware.freeDiskGb} GB free`
       : "inspecting system...";
@@ -219,17 +298,16 @@ export class TerminalUI {
             ? c.yellow(`restarting backend (#${status.restarts})...`)
             : c.dim(`${status.url}/v1`);
 
-    lines.push(`  ${stepIcon(0)} ${c.dim("Hardware")}  ${truncateMiddle(hwText, cols - 16)}`);
-    lines.push(`  ${stepIcon(1)} ${c.dim("Runtime ")}  ${truncateMiddle(rtText, cols - 16)}`);
-    lines.push(`  ${stepIcon(2)} ${c.dim("Model   ")}  ${truncateMiddle(modelText, cols - 16)}`);
+    lines.push(`  ${stepIcon(0)} ${c.dim("Hardware")}  ${truncateMiddle(hwText, fieldWidth)}`);
+    lines.push(`  ${stepIcon(1)} ${c.dim("Runtime ")}  ${truncateMiddle(rtText, fieldWidth)}`);
+    lines.push(`  ${stepIcon(2)} ${c.dim("Model   ")}  ${truncateMiddle(modelText, fieldWidth)}`);
     lines.push(`  ${stepIcon(3)} ${c.dim("Server  ")}  ${serveText}`);
 
     // Live progress bar when bootstrapping or downloading
     if (status.progress) {
       const p = status.progress;
-      const barWidth = Math.max(20, Math.min(38, cols - 34));
-      const bar = renderBar(p.percent, barWidth, this.colored);
-      const pct = c.bold(`${p.percent.toFixed(1).padStart(5)}%`);
+      const pctStr = `${p.percent.toFixed(1).padStart(5)}%`;
+      const pct = c.bold(pctStr);
       lines.push("");
 
       if (p.bytesTotal > 0) {
@@ -239,12 +317,27 @@ export class TerminalUI {
           p.etaSec ? `ETA ${formatEta(p.etaSec)}` : null,
           `${p.filesDone}/${p.filesTotal} files`,
         ].filter(Boolean).join(" · ");
-        lines.push(`  ${bar} ${pct}  ${c.cyan(stats)}`);
+
+        // Fit bar + pct + stats onto a single row without wrapping.
+        const fixedOverhead = 2 + 1 + pctStr.length + 2; // "  " + " " + pct + "  "
+        const barWidth = Math.max(10, Math.min(36, maxCols - fixedOverhead - stats.length));
+        const bar = renderBar(p.percent, barWidth, this.colored);
+        if (fixedOverhead + barWidth + stats.length <= maxCols) {
+          lines.push(`  ${bar} ${pct}  ${c.cyan(stats)}`);
+        } else {
+          // Very narrow terminal: put bar+pct on one line and stats on the next.
+          const narrowBar = renderBar(p.percent, Math.max(10, Math.min(36, maxCols - 10)), this.colored);
+          lines.push(`  ${narrowBar} ${pct}`);
+          lines.push(`  ${c.cyan(stats)}`);
+        }
         if (p.currentFile) {
-          lines.push(`  ${c.dim("↳")} ${c.dim(truncateMiddle(p.currentFile, cols - 6))}`);
+          lines.push(`  ${c.dim("↳")} ${c.dim(truncateMiddle(p.currentFile, Math.max(12, maxCols - 6)))}`);
         }
       } else {
-        lines.push(`  ${bar} ${pct}  ${c.cyan(truncateMiddle(p.label, cols - barWidth - 12))}`);
+        const barWidth = Math.max(10, Math.min(32, maxCols - 34));
+        const bar = renderBar(p.percent, barWidth, this.colored);
+        const labelMax = Math.max(10, maxCols - barWidth - pctStr.length - 6);
+        lines.push(`  ${bar} ${pct}  ${c.cyan(truncateMiddle(p.label, labelMax))}`);
       }
     } else if (status.phase === "error" && status.lastError) {
       lines.push("");
@@ -269,32 +362,28 @@ export class TerminalUI {
       lines.push(`  ${c.dim("Dashboard:")} ${c.cyan(status.url)}  ${c.dim("·  Ctrl+C to stop")}`);
     }
 
+    // Clip every line strictly to maxCols so nothing can ever soft-wrap and break cursor math.
+    const clipped = lines.map((line) => clipAnsi(line, maxCols));
+
     // Move cursor back to top of previous frame and repaint cleanly.
     let out = "";
     if (this.renderedLines > 0) {
       out += `\x1b[${this.renderedLines}A\r`;
     }
-    for (const line of lines) {
+    for (const line of clipped) {
       out += `\x1b[2K${line}\n`;
     }
-    // Clear any leftover lines if the new frame is shorter than the old frame.
-    if (this.renderedLines > lines.length) {
-      const extra = this.renderedLines - lines.length;
-      for (let i = 0; i < extra; i++) out += "\x1b[2K\n";
-      out += `\x1b[${extra}A`;
-    }
+    // Clear any leftover lines below if the new frame is shorter than the old frame.
+    out += "\x1b[J";
 
-    this.renderedLines = lines.length;
+    this.renderedLines = clipped.length;
     this.stream.write(out);
   }
 
   finish(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.stopTimer();
     if (this.isTty) {
       if (this.lastStatus) this.renderTty(this.lastStatus);
       this.stream.write("\x1b[?25h"); // show cursor
