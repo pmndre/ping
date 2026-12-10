@@ -1,4 +1,9 @@
-# ping
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="ping" width="360">
+  </picture>
+</h1>
 
 Run a local **Qwen4-35B-A3B** server with one command. Built for [Pine](https://github.com/pmndre/pine) so local AI works right away with no cloud key, and compatible with any OpenAI client.
 

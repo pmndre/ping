@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3760 800" width="3760" height="800" fill="none" role="img" aria-label="PING">
+<rect x="280" y="560" width="240" height="240" fill="black"/>
+<rect x="280" y="280" width="240" height="240" fill="black"/>
+<rect x="0" y="280" width="240" height="240" fill="black"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M560 0H280V240H560V520H800V0H560Z" fill="black"/>
+<rect x="1080" y="0" width="240" height="240" fill="black"/>
+<rect x="1080" y="280" width="240" height="240" fill="black"/>
+<rect x="1080" y="560" width="240" height="240" fill="black"/>
+<rect x="1600" y="0" width="240" height="240" fill="black"/>
+<rect x="1600" y="280" width="240" height="240" fill="black"/>
+<rect x="1600" y="560" width="240" height="240" fill="black"/>
+<rect x="2160" y="560" width="240" height="240" fill="black"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M2160 0H1880V240H2160V520H2400V0H2160Z" fill="black"/>
+<rect x="2680" y="0" width="240" height="240" fill="black"/>
+<rect x="2960" y="0" width="240" height="240" fill="black"/>
+<rect x="3240" y="0" width="240" height="240" fill="black"/>
+<rect x="2680" y="280" width="240" height="240" fill="black"/>
+<rect x="2680" y="560" width="240" height="240" fill="black"/>
+<rect x="2960" y="560" width="240" height="240" fill="black"/>
+<rect x="3240" y="560" width="240" height="240" fill="black"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M3520 280H3240V520H3520V800H3760V280H3520Z" fill="black"/>
+</svg>
