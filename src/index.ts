@@ -7,6 +7,7 @@ export {
   maxComfortableRamGb,
   MODEL_CATALOG,
   MODEL_FAMILIES,
+  parseModelIdentifier,
   pickRecommendedFamily,
   resolveEngineAndDevice,
   selectPlan,

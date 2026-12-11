@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
-import { getModelFamily, selectPlan } from "./catalog.js";
+import { getModelFamily, listFittingFamilies, parseModelIdentifier, selectPlan } from "./catalog.js";
 import { isModelCached, pullHfModel } from "./download.js";
 import { buildLamqLaunchSpec, ensureLamqRuntime } from "./engine-lamq.js";
 import { buildLlamaLaunchSpec, ensureLlamaRuntime } from "./engine-llama.js";
@@ -10,13 +10,16 @@ import { buildPineModelsConfig } from "./pine-config.js";
 import { BackendSupervisor } from "./supervisor.js";
 import { renderWebDashboardHtml } from "./ui.js";
 import {
+  type AvailableModelInfo,
   type BackendLaunchSpec,
   type DaemonPhase,
   DEFAULT_HOST,
   DEFAULT_MODEL_ID,
+  DEFAULT_ON_DEMAND_IDLE_MIN,
   DEFAULT_PORT,
   type ExecutionPlan,
   type HardwareProfile,
+  type ModelFamilyId,
   PACKAGE_VERSION,
   type PingStatus,
   type RequestState,
@@ -25,11 +28,26 @@ import {
   type TransferProgress,
 } from "./types.js";
 
+export interface ModelTarget {
+  family: ModelFamilyId;
+  variant?: string;
+}
+
+interface PreparedTarget {
+  plan: ExecutionPlan;
+  hardware: HardwareProfile;
+  modelId: string;
+  buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
+}
+
 export interface PingServerHooks {
+  /** Override hardware probing in tests. */
+  probeHardware?: () => Promise<HardwareProfile>;
   /** Override preparation pipeline in tests (bypasses real downloads/bootstraps). */
   prepareBackend?: (ctx: {
     setPhase: (phase: DaemonPhase, detail?: string) => void;
     setProgress: (progress?: TransferProgress) => void;
+    target?: ModelTarget;
   }) => Promise<{
     plan: ExecutionPlan;
     hardware: HardwareProfile;
@@ -37,6 +55,13 @@ export interface PingServerHooks {
   }>;
   onStatus?: (status: PingStatus) => void;
   onLog?: (line: string) => void;
+}
+
+class UnknownModelError extends Error {
+  constructor(raw: string) {
+    super(`Unknown model "${raw}". Available models: qwen4-35b-a3b, inkling-2-mini`);
+    this.name = "UnknownModelError";
+  }
 }
 
 const QWEN4_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -65,6 +90,8 @@ export class PingServer {
   private port: number;
   private modelId: string;
   private readonly explicitModelId: boolean;
+  private readonly onDemand: boolean;
+  private readonly idleTimeoutMs: number;
   private readonly startedAt = new Date().toISOString();
   private server: http.Server | null = null;
   private supervisor: BackendSupervisor | null = null;
@@ -79,6 +106,7 @@ export class PingServer {
   private initPromise: Promise<void> | null = null;
   private inferenceBusy = false;
   private readonly inferenceQueue: Array<{ grant: () => void; cancel: () => void }> = [];
+  private readonly preparedTargets = new Map<string, PreparedTarget>();
   private nextRequestId = 1;
   private totalRequests = 0;
   private readonly recentRequests: TrackedRequest[] = [];
@@ -89,11 +117,56 @@ export class PingServer {
     this.host = opts.host ?? DEFAULT_HOST;
     this.port = opts.port ?? DEFAULT_PORT;
     this.explicitModelId = Boolean(opts.modelId);
-    this.modelId = opts.modelId ?? (opts.model && opts.model !== "auto" ? opts.model : DEFAULT_MODEL_ID);
+    this.onDemand = Boolean(opts.onDemand);
+    this.modelId =
+      opts.modelId ??
+      (opts.model && opts.model !== "auto"
+        ? opts.model
+        : this.onDemand
+          ? "on-demand"
+          : DEFAULT_MODEL_ID);
+    if (opts.idleTimeoutMs !== undefined) {
+      this.idleTimeoutMs = Math.max(0, opts.idleTimeoutMs);
+    } else if (opts.idleTimeoutMin !== undefined) {
+      this.idleTimeoutMs = Math.max(0, opts.idleTimeoutMin) * 60_000;
+    } else if (this.onDemand) {
+      this.idleTimeoutMs = DEFAULT_ON_DEMAND_IDLE_MIN * 60_000;
+    } else {
+      this.idleTimeoutMs = 0;
+    }
+  }
+
+  private getAvailableModels(): AvailableModelInfo[] {
+    if (!this.hardware) return [];
+    const paths = resolvePingPaths(this.opts.home);
+    const saved = readSavedConfig(paths);
+    const enginePref =
+      this.opts.engine && this.opts.engine !== "auto" ? this.opts.engine : (saved?.engine ?? "auto");
+    const families = listFittingFamilies(this.hardware, enginePref);
+    const isLoaded = Boolean(this.supervisor?.isReady);
+    return families.map((f) => {
+      const id = getModelFamily(f.family.id).defaultModelId;
+      const loadedHere = isLoaded && this.plan?.family === f.family.id;
+      const spec = loadedHere && this.plan ? this.plan.model : f.recommendedVariant;
+      const ctx = loadedHere && this.plan ? this.plan.context : (this.opts.context ?? spec.defaultContext);
+      return {
+        id,
+        family: f.family.id,
+        variant: spec.variant,
+        label: spec.label,
+        context: ctx,
+        recommended: f.recommended,
+        loaded: loadedHere,
+      };
+    });
   }
 
   getStatus(): PingStatus {
     const ready = this.phase === "ready" || this.phase === "idle";
+    const loaded = Boolean(this.supervisor?.isReady);
+    const idleTimeoutMin =
+      this.idleTimeoutMs > 0 ? Math.round((this.idleTimeoutMs / 60_000) * 100) / 100 : undefined;
+    const availableModels = this.onDemand ? this.getAvailableModels() : undefined;
     return {
       ok: this.phase !== "error" && this.phase !== "stopping",
       ready,
@@ -104,6 +177,10 @@ export class PingServer {
       port: this.port,
       url: `http://${this.host}:${this.port}`,
       modelId: this.modelId,
+      onDemand: this.onDemand || undefined,
+      loaded,
+      idleTimeoutMin,
+      availableModels,
       family: this.plan?.family,
       variant: this.plan?.variant,
       engine: this.plan?.engine,
@@ -122,7 +199,9 @@ export class PingServer {
       progress: this.progress,
       hardware: this.hardware ?? undefined,
       activity: {
-        active: this.recentRequests.filter((r) => r.state === "active" || r.state === "retrying").length,
+        active: this.recentRequests.filter(
+          (r) => r.state === "active" || r.state === "retrying" || r.state === "loading",
+        ).length,
         queued: this.recentRequests.filter((r) => r.state === "queued").length,
         total: this.totalRequests,
         recent: this.recentRequests.slice(0, 5).map((r) => ({ ...r })),
@@ -145,7 +224,7 @@ export class PingServer {
 
   private setPhase(phase: DaemonPhase, errorOrDetail?: string): void {
     this.phase = phase;
-    if (phase === "ready" && !this.readyAt) {
+    if ((phase === "ready" || (phase === "idle" && this.onDemand)) && !this.readyAt) {
       this.readyAt = new Date().toISOString();
     }
     if (phase === "error") {
@@ -198,33 +277,36 @@ export class PingServer {
   }
 
   private async initialize(): Promise<void> {
-    let buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
-
-    if (this.hooks.prepareBackend) {
-      const prepared = await this.hooks.prepareBackend({
-        setPhase: (p, d) => this.setPhase(p, d),
-        setProgress: (pr) => this.setProgress(pr),
-      });
-      this.plan = prepared.plan;
-      this.hardware = prepared.hardware;
-      if (!this.explicitModelId) {
-        this.modelId = getModelFamily(prepared.plan.family).defaultModelId;
-      }
-      buildLaunchSpec = prepared.buildLaunchSpec;
-    } else {
-      const prepared = await this.prepareDefaultBackend();
-      this.plan = prepared.plan;
-      this.hardware = prepared.hardware;
-      buildLaunchSpec = prepared.buildLaunchSpec;
+    if (this.onDemand) {
+      const paths = resolvePingPaths(this.opts.home);
+      ensureDir(paths.home);
+      ensureDir(paths.modelsDir);
+      ensureDir(paths.cacheDir);
+      this.setPhase("probing");
+      this.hardware = this.hooks.probeHardware
+        ? await this.hooks.probeHardware()
+        : await probeHardware(paths.home);
+      this.hooks.onLog?.(
+        `on-demand scheduler ready (idle unload: ${this.idleTimeoutMs > 0 ? `${Math.round(this.idleTimeoutMs / 1000)}s` : "disabled"})`,
+      );
+      this.setPhase("idle");
+      return;
     }
 
-    const idleTimeoutMs = (this.opts.idleTimeoutMin ?? 0) > 0
-      ? (this.opts.idleTimeoutMin ?? 0) * 60_000
-      : 0;
+    const prepared = await this.prepareTarget();
+    this.activatePreparedTarget(prepared);
+    await this.supervisor!.ensureRunning();
+  }
 
+  private activatePreparedTarget(prepared: PreparedTarget): void {
+    this.plan = prepared.plan;
+    this.hardware = prepared.hardware;
+    if (!this.explicitModelId) {
+      this.modelId = prepared.modelId;
+    }
     this.supervisor = new BackendSupervisor({
-      buildLaunchSpec,
-      idleTimeoutMs,
+      buildLaunchSpec: prepared.buildLaunchSpec,
+      idleTimeoutMs: this.idleTimeoutMs,
       onStateChange: (state, detail) => {
         this.setPhase(state, detail);
       },
@@ -232,11 +314,49 @@ export class PingServer {
         this.hooks.onLog?.(line);
       },
     });
-
-    await this.supervisor.ensureRunning();
   }
 
-  private async prepareDefaultBackend(): Promise<{
+  private async prepareTarget(target?: ModelTarget): Promise<PreparedTarget> {
+    const cacheKey = target ? `${target.family}:${target.variant ?? "auto"}` : "__default__";
+    const cached = this.preparedTargets.get(cacheKey);
+    if (cached) return cached;
+
+    let prepared: PreparedTarget;
+    if (this.hooks.prepareBackend) {
+      const res = await this.hooks.prepareBackend({
+        setPhase: (p, d) => this.setPhase(p, d),
+        setProgress: (pr) => this.setProgress(pr),
+        target,
+      });
+      const modelId = this.explicitModelId
+        ? this.modelId
+        : getModelFamily(res.plan.family).defaultModelId;
+      prepared = {
+        plan: res.plan,
+        hardware: res.hardware,
+        modelId,
+        buildLaunchSpec: res.buildLaunchSpec,
+      };
+    } else {
+      const res = await this.prepareDefaultBackend(target);
+      const modelId = this.explicitModelId
+        ? this.modelId
+        : getModelFamily(res.plan.family).defaultModelId;
+      prepared = {
+        plan: res.plan,
+        hardware: res.hardware,
+        modelId,
+        buildLaunchSpec: res.buildLaunchSpec,
+      };
+    }
+
+    const exactKey = `${prepared.plan.family}:${prepared.plan.variant}`;
+    this.preparedTargets.set(cacheKey, prepared);
+    this.preparedTargets.set(exactKey, prepared);
+    return prepared;
+  }
+
+  private async prepareDefaultBackend(target?: ModelTarget): Promise<{
     plan: ExecutionPlan;
     hardware: HardwareProfile;
     buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
@@ -246,28 +366,40 @@ export class PingServer {
     ensureDir(paths.modelsDir);
     ensureDir(paths.cacheDir);
 
-    this.setPhase("probing");
-    const hardware = await probeHardware(paths.home);
-    this.hardware = hardware;
+    let hardware = this.hardware;
+    if (!hardware) {
+      this.setPhase("probing");
+      hardware = await probeHardware(paths.home);
+      this.hardware = hardware;
+    }
 
     const saved = readSavedConfig(paths);
     const hasExplicitSelection = Boolean(
+      target ||
       (this.opts.model && this.opts.model !== "auto") ||
       (this.opts.variant && this.opts.variant !== "auto") ||
       (this.opts.tier && this.opts.tier !== "auto"),
     );
 
+    const requestedModel = target ? target.family : (hasExplicitSelection ? this.opts.model : (saved?.model ?? this.opts.model));
+    const requestedVariant = target
+      ? (target.variant ?? (saved?.model === target.family ? saved.variant : undefined))
+      : (hasExplicitSelection ? this.opts.variant : (saved?.variant ?? this.opts.variant));
+
     let plan = selectPlan({
       hardware,
-      model: hasExplicitSelection ? this.opts.model : (saved?.model ?? this.opts.model),
-      variant: hasExplicitSelection ? this.opts.variant : (saved?.variant ?? this.opts.variant),
+      model: requestedModel,
+      variant: requestedVariant,
       engine: this.opts.engine && this.opts.engine !== "auto" ? this.opts.engine : (saved?.engine ?? "auto"),
-      tier: this.opts.tier,
+      tier: target ? "auto" : this.opts.tier,
       context: this.opts.context,
       routerMode: this.opts.routerMode,
     });
+    const modelId = this.explicitModelId
+      ? this.modelId
+      : getModelFamily(plan.family).defaultModelId;
     if (!this.explicitModelId) {
-      this.modelId = getModelFamily(plan.family).defaultModelId;
+      this.modelId = modelId;
     }
     this.plan = plan;
     this.hooks.onLog?.(`hardware: ${hardware.platform}/${hardware.arch}, ${hardware.totalRamGb} GB RAM, GPU=${hardware.gpu.name}`);
@@ -294,7 +426,7 @@ export class PingServer {
           hardware,
           model: plan.family,
           engine: "llama",
-          tier: this.opts.tier,
+          tier: target ? "auto" : this.opts.tier,
           context: this.opts.context,
         });
         this.plan = plan;
@@ -367,7 +499,7 @@ export class PingServer {
     const finalPlan = plan;
     const finalBin = runtimeBin;
     const finalDrafterDir = drafterDir;
-    const modelId = this.modelId;
+    const finalHardware = hardware;
 
     const buildLaunchSpec = (internalPort: number): BackendLaunchSpec => {
       if (finalPlan.engine === "lamq") {
@@ -386,12 +518,12 @@ export class PingServer {
         modelDir,
         modelId,
         plan: finalPlan,
-        hardware,
+        hardware: finalHardware,
         internalPort,
       });
     };
 
-    return { plan: finalPlan, hardware, buildLaunchSpec };
+    return { plan: finalPlan, hardware: finalHardware, buildLaunchSpec };
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -426,15 +558,24 @@ export class PingServer {
     }
 
     if (pathname === "/ping/pine-config" && method === "GET") {
+      const available = this.onDemand ? this.getAvailableModels() : [];
       writeJson(
         res,
         200,
-        buildPineModelsConfig({
-          host: this.host,
-          port: this.port,
-          modelId: this.modelId,
-          contextWindow: this.plan?.context ?? 32768,
-        }),
+        buildPineModelsConfig(
+          available.length > 0
+            ? {
+                host: this.host,
+                port: this.port,
+                models: available.map((m) => ({ id: m.id, contextWindow: m.context })),
+              }
+            : {
+                host: this.host,
+                port: this.port,
+                modelId: this.modelId,
+                contextWindow: this.plan?.context ?? 32768,
+              },
+        ),
       );
       return;
     }
@@ -461,7 +602,13 @@ export class PingServer {
     if (pathname === "/health" && method === "GET") {
       const status = this.getStatus();
       if (status.ready) {
-        writeJson(res, 200, { status: "ok", phase: status.phase, model: this.modelId });
+        writeJson(res, 200, {
+          status: "ok",
+          phase: status.phase,
+          model: status.loaded ? this.modelId : null,
+          loaded: status.loaded,
+          onDemand: this.onDemand,
+        });
       } else {
         writeJson(res, 503, {
           status: status.phase === "error" ? "error" : "loading",
@@ -474,6 +621,38 @@ export class PingServer {
     }
 
     if (pathname === "/v1/models" && method === "GET") {
+      const created = Math.floor(Date.parse(this.startedAt) / 1000);
+      if (this.onDemand && this.hardware) {
+        const available = this.getAvailableModels();
+        writeJson(res, 200, {
+          object: "list",
+          data: available.map((m) => {
+            const isCurrent = this.plan?.family === m.family;
+            const state = m.loaded
+              ? "loaded"
+              : isCurrent && (this.phase === "loading" || this.phase === "downloading" || this.phase === "bootstrapping")
+                ? "loading"
+                : "unloaded";
+            return {
+              id: m.id,
+              object: "model",
+              created,
+              owned_by: "pmndre-ping",
+              max_model_len: m.context,
+              context_length: m.context,
+              meta: {
+                title: m.label,
+                state,
+                variant: m.variant,
+                recommended: m.recommended,
+                on_demand: true,
+              },
+            };
+          }),
+        });
+        return;
+      }
+
       const state = this.phase === "ready" ? "loaded" : this.phase === "idle" ? "unloaded" : "loading";
       const ctx = this.plan?.context ?? 32768;
       writeJson(res, 200, {
@@ -482,7 +661,7 @@ export class PingServer {
           {
             id: this.modelId,
             object: "model",
-            created: Math.floor(Date.parse(this.startedAt) / 1000),
+            created,
             owned_by: "pmndre-ping",
             max_model_len: ctx,
             context_length: ctx,
@@ -529,9 +708,13 @@ export class PingServer {
       return;
     }
 
-    // All inference routes proxy to the supervised backend.
+    // All inference routes proxy to the supervised backend (POSTs go through the on-demand FIFO scheduler).
     if (pathname.startsWith("/v1/")) {
-      await this.proxyToBackend(req, res, pathname + url.search);
+      if (method === "POST") {
+        await this.proxyScheduledPost(req, res, pathname + url.search);
+      } else {
+        await this.proxyToBackend(req, res, pathname + url.search);
+      }
       return;
     }
 
@@ -565,10 +748,20 @@ export class PingServer {
     if (this.recentRequests.length > 16) {
       // Keep active/queued entries first, then newest completed entries.
       const keepActive = this.recentRequests.filter(
-        (r) => r.state === "active" || r.state === "queued" || r.state === "retrying",
+        (r) =>
+          r.state === "active" ||
+          r.state === "queued" ||
+          r.state === "retrying" ||
+          r.state === "loading",
       );
       const keepDone = this.recentRequests
-        .filter((r) => r.state !== "active" && r.state !== "queued" && r.state !== "retrying")
+        .filter(
+          (r) =>
+            r.state !== "active" &&
+            r.state !== "queued" &&
+            r.state !== "retrying" &&
+            r.state !== "loading",
+        )
         .slice(0, Math.max(5, 16 - keepActive.length));
       this.recentRequests.length = 0;
       this.recentRequests.push(...keepActive, ...keepDone);
@@ -654,6 +847,127 @@ export class PingServer {
     });
   }
 
+  private resolveTargetForRequest(rawModel?: string): ModelTarget {
+    const trimmed = rawModel?.trim();
+    if (!trimmed || trimmed === "auto" || trimmed === "default") {
+      if (this.plan) {
+        return { family: this.plan.family, variant: this.plan.variant };
+      }
+      const paths = resolvePingPaths(this.opts.home);
+      const saved = readSavedConfig(paths);
+      if (this.opts.model && this.opts.model !== "auto") {
+        return { family: this.opts.model, variant: this.opts.variant };
+      }
+      if (saved?.model) {
+        return { family: saved.model, variant: saved.variant };
+      }
+      if (this.hardware) {
+        const rec = selectPlan({
+          hardware: this.hardware,
+          engine: this.opts.engine ?? "auto",
+          tier: this.opts.tier ?? "auto",
+          context: this.opts.context,
+          routerMode: this.opts.routerMode,
+        });
+        return { family: rec.family, variant: rec.variant };
+      }
+      return { family: DEFAULT_MODEL_ID };
+    }
+
+    if (this.explicitModelId && trimmed === this.modelId) {
+      if (this.plan) {
+        return { family: this.plan.family, variant: this.plan.variant };
+      }
+      const parsedOwn = parseModelIdentifier(trimmed);
+      if (parsedOwn) return parsedOwn;
+      return {
+        family: this.opts.model && this.opts.model !== "auto" ? this.opts.model : DEFAULT_MODEL_ID,
+        variant: this.opts.variant,
+      };
+    }
+
+    const parsed = parseModelIdentifier(trimmed);
+    if (!parsed) {
+      throw new UnknownModelError(trimmed);
+    }
+
+    if (parsed.variant) {
+      return parsed;
+    }
+
+    // No explicit variant suffix: preserve currently loaded variant for this family if active,
+    // or user's configured variant for this family, else let selectPlan pick the recommended one.
+    if (this.plan && this.plan.family === parsed.family) {
+      return { family: parsed.family, variant: this.plan.variant };
+    }
+    if (this.opts.model === parsed.family && this.opts.variant && this.opts.variant !== "auto") {
+      return { family: parsed.family, variant: this.opts.variant };
+    }
+    const saved = readSavedConfig(resolvePingPaths(this.opts.home));
+    if (saved?.model === parsed.family && saved.variant) {
+      return { family: parsed.family, variant: saved.variant };
+    }
+    return parsed;
+  }
+
+  private isTargetLoaded(target: ModelTarget): boolean {
+    if (!this.supervisor?.isReady || !this.plan) return false;
+    if (this.plan.family !== target.family) return false;
+    if (target.variant && this.plan.variant !== target.variant) return false;
+    return true;
+  }
+
+  /**
+   * Ensure the requested model is loaded and healthy.
+   * Must be called while holding the FIFO inference slot so any previous request
+   * has completed before unloading and switching backends.
+   */
+  private async ensureModelLoaded(
+    target: ModelTarget,
+    entry: TrackedRequest,
+    startedMs: number,
+  ): Promise<BackendLaunchSpec> {
+    if (this.isTargetLoaded(target) && this.supervisor?.currentSpec) {
+      return this.supervisor.currentSpec;
+    }
+
+    this.updateTrackedRequest(entry, startedMs, "loading");
+
+    // Same model was unloaded by idle timeout: wake the existing supervisor.
+    const sameFamily = this.plan?.family === target.family;
+    const sameVariant = !target.variant || this.plan?.variant === target.variant;
+    if (this.supervisor && sameFamily && sameVariant) {
+      this.hooks.onLog?.(`waking idle model: ${this.plan?.model.label ?? target.family}`);
+      return this.supervisor.ensureRunning();
+    }
+
+    // Switching models (or loading for the first time in on-demand mode):
+    // stop and unload any previous backend first to reclaim RAM/VRAM.
+    if (this.supervisor) {
+      this.hooks.onLog?.(
+        `switching model: unloading ${this.plan?.model.label ?? this.modelId} -> loading ${target.family}${target.variant ? ` (${target.variant})` : ""}`,
+      );
+      const prev = this.supervisor;
+      this.supervisor = null;
+      await prev.stop();
+    }
+
+    try {
+      const prepared = await this.prepareTarget(target);
+      this.activatePreparedTarget(prepared);
+      return await this.supervisor!.ensureRunning();
+    } catch (err) {
+      // Keep an on-demand scheduler alive in idle state so later valid requests still work.
+      if (this.onDemand && !this.supervisor) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        this.phase = "idle";
+        this.progress = undefined;
+        this.emitStatus();
+      }
+      throw err;
+    }
+  }
+
   private async proxyToBackend(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -664,7 +978,9 @@ export class PingServer {
         error: {
           message: this.lastError
             ? `ping failed to start: ${this.lastError}`
-            : `ping is still ${this.phase} (watch /ping/status)`,
+            : this.onDemand
+              ? "No model currently loaded (send a POST /v1/chat/completions with a model to load on demand)"
+              : `ping is still ${this.phase} (watch /ping/status)`,
           type: "server_not_ready",
           phase: this.phase,
         },
@@ -682,14 +998,6 @@ export class PingServer {
           type: "backend_unavailable",
         },
       });
-      return;
-    }
-
-    // Single-stream LAMQ rejects overlapping requests with 503 ("model is busy"),
-    // including briefly after a cancelled prefill is still unwinding on GPU.
-    // Serialize POST /v1/* requests in FIFO order and retry transient 503 busy responses.
-    if (spec.engine === "lamq" && req.method === "POST") {
-      await this.proxyQueuedLamqPost(req, res, spec, targetPath);
       return;
     }
 
@@ -759,12 +1067,28 @@ export class PingServer {
     req.pipe(upstreamReq);
   }
 
-  private async proxyQueuedLamqPost(
+  private async proxyScheduledPost(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    spec: BackendLaunchSpec,
     targetPath: string,
   ): Promise<void> {
+    if (this.onDemand && (this.phase === "starting" || this.phase === "probing") && this.initPromise) {
+      await this.initPromise;
+    }
+
+    if (!this.onDemand && !this.supervisor) {
+      writeJson(res, 503, {
+        error: {
+          message: this.lastError
+            ? `ping failed to start: ${this.lastError}`
+            : `ping is still ${this.phase} (watch /ping/status)`,
+          type: "server_not_ready",
+          phase: this.phase,
+        },
+      });
+      return;
+    }
+
     let body: Buffer;
     try {
       body = await this.readBody(req);
@@ -786,16 +1110,59 @@ export class PingServer {
       };
     } catch {}
 
+    let target: ModelTarget;
+    try {
+      target = this.resolveTargetForRequest(meta?.model);
+    } catch (err) {
+      if (err instanceof UnknownModelError) {
+        writeJson(res, 404, { error: { message: err.message, type: "invalid_request_error", code: "model_not_found" } });
+        return;
+      }
+      throw err;
+    }
+
     const willQueue = this.inferenceBusy;
+    const needsLoad = !this.isTargetLoaded(target);
     const { entry, startedMs } = this.beginTrackedRequest(
       req,
       targetPath,
-      willQueue ? "queued" : "active",
-      meta,
+      willQueue ? "queued" : needsLoad ? "loading" : "active",
+      { model: meta?.model ?? target.family, stream: meta?.stream },
     );
 
     const granted = await this.acquireInferenceSlot(res);
     if (!granted) {
+      this.updateTrackedRequest(entry, startedMs, "aborted");
+      return;
+    }
+
+    if (res.writableEnded || res.destroyed || this.abortController.signal.aborted) {
+      this.releaseInferenceSlot();
+      this.updateTrackedRequest(entry, startedMs, "aborted");
+      return;
+    }
+
+    let spec: BackendLaunchSpec;
+    try {
+      spec = await this.ensureModelLoaded(target, entry, startedMs);
+    } catch (err) {
+      this.releaseInferenceSlot();
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = /unknown variant|not supported|only available/i.test(msg) ? 400 : 503;
+      this.updateTrackedRequest(entry, startedMs, "error", code);
+      if (!res.writableEnded && !res.headersSent) {
+        writeJson(res, code, {
+          error: {
+            message: `Failed to load ${target.family}: ${msg}`,
+            type: code === 400 ? "invalid_request_error" : "backend_unavailable",
+          },
+        });
+      }
+      return;
+    }
+
+    if (res.writableEnded || res.destroyed || this.abortController.signal.aborted) {
+      this.releaseInferenceSlot();
       this.updateTrackedRequest(entry, startedMs, "aborted");
       return;
     }

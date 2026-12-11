@@ -330,3 +330,180 @@ srv.listen(port, "127.0.0.1");
   assert.equal(statusRes.activity.recent[0].statusCode, 200);
   assert.equal(statusRes.activity.recent[0].path, "/v1/chat/completions");
 });
+
+test("PingServer --on-demand scheduler loads on demand, retains active model, drains before switching, and unloads on idle", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-sched-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const eventLogFile = path.join(tmpDir, "events.log");
+  const script = path.join(tmpDir, "mock-model-backend.mjs");
+  fs.writeFileSync(
+    script,
+    `import fs from "node:fs";
+import http from "node:http";
+const port = Number(process.argv[2]);
+const family = process.argv[3];
+const logFile = process.argv[4];
+const log = (ev) => fs.appendFileSync(logFile, ev + "\\n");
+log("start:" + family + ":" + process.pid);
+process.on("SIGTERM", () => {
+  log("stop:" + family + ":" + process.pid);
+  process.exit(0);
+});
+const srv = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", family }));
+    return;
+  }
+  if (req.url === "/v1/chat/completions" && req.method === "POST") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const delay = body.messages?.[0]?.content === "slow" ? 180 : 20;
+      log("req_start:" + family + ":" + body.messages?.[0]?.content);
+      setTimeout(() => {
+        log("req_done:" + family + ":" + body.messages?.[0]?.content);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          id: "cmpl-" + family,
+          model: family,
+          choices: [{ index: 0, message: { role: "assistant", content: family + ":" + process.pid + ":" + body.messages?.[0]?.content } }],
+        }));
+      }, delay);
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, "127.0.0.1");
+`,
+  );
+
+  const mockHw: HardwareProfile = {
+    platform: "darwin",
+    arch: "arm64",
+    cpuModel: "Apple M4 Pro",
+    cpuCores: 14,
+    totalRamGb: 24,
+    freeRamGb: 12,
+    freeDiskGb: 100,
+    gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
+  };
+
+  const prepareCalls: string[] = [];
+  const server = new PingServer(
+    { port: 0, host: "127.0.0.1", onDemand: true, idleTimeoutMs: 450 },
+    {
+      probeHardware: async () => mockHw,
+      prepareBackend: async ({ target }) => {
+        const family = target?.family ?? "qwen4-35b-a3b";
+        prepareCalls.push(family);
+        const model = findModel("lamq", "medium", family);
+        const plan: ExecutionPlan = {
+          family,
+          engine: "lamq",
+          tier: "medium",
+          variant: model.variant,
+          model,
+          context: model.defaultContext,
+          device: "mlx",
+          reason: "test",
+          allowFallback: false,
+        };
+        return {
+          plan,
+          hardware: mockHw,
+          buildLaunchSpec: (internalPort) => ({
+            engine: "lamq",
+            command: process.execPath,
+            args: [script, String(internalPort), family, eventLogFile],
+            internalPort,
+            healthPath: "/health",
+            hasNativeProps: false,
+          }),
+        };
+      },
+    },
+  );
+  t.after(() => server.stop());
+
+  const { url, ready } = await server.start();
+  await ready;
+
+  // 1. Starts immediately in idle with nothing loaded and both models advertised.
+  const initialStatus = (await (await fetch(`${url}/ping/status`)).json()) as any;
+  assert.equal(initialStatus.phase, "idle");
+  assert.equal(initialStatus.ready, true);
+  assert.equal(initialStatus.loaded, false);
+  assert.equal(initialStatus.onDemand, true);
+  assert.equal(prepareCalls.length, 0);
+
+  const modelsRes = (await (await fetch(`${url}/v1/models`)).json()) as any;
+  assert.equal(modelsRes.data.length, 2);
+  assert.deepEqual(
+    modelsRes.data.map((m: any) => m.id),
+    ["qwen4-35b-a3b", "inkling-2-mini"],
+  );
+  assert.equal(modelsRes.data[0].meta.state, "unloaded");
+
+  const pineCfg = (await (await fetch(`${url}/ping/pine-config`)).json()) as any;
+  assert.equal(pineCfg.providers.ping.models.length, 2);
+
+  const chat = (model: string, content: string) =>
+    fetch(`${url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content }] }),
+    }).then(async (r) => ({ status: r.status, body: (await r.json()) as any }));
+
+  // 2. First request for inkling loads inkling on demand.
+  const ink1 = await chat("inkling-2-mini", "first");
+  assert.equal(ink1.status, 200);
+  const ink1Text: string = ink1.body.choices[0].message.content;
+  assert.match(ink1Text, /^inkling-2-mini:\d+:first$/);
+  const inkPid = ink1Text.split(":")[1]!;
+
+  // 3. Second request for inkling retains the exact same loaded backend process (no reload).
+  const ink2 = await chat("inkling-2-mini", "second");
+  assert.equal(ink2.status, 200);
+  assert.equal(ink2.body.choices[0].message.content, `inkling-2-mini:${inkPid}:second`);
+  assert.deepEqual(prepareCalls, ["inkling-2-mini"]);
+
+  // 4. Overlapping switch: start slow inkling request, then request qwen4 mid-flight.
+  const slowInkPromise = chat("inkling-2-mini", "slow");
+  await new Promise((r) => setTimeout(r, 45));
+  const qwen1Promise = chat("qwen4-35b-a3b", "after-switch");
+
+  const [slowInk, qwen1] = await Promise.all([slowInkPromise, qwen1Promise]);
+  assert.equal(slowInk.status, 200);
+  assert.equal(slowInk.body.choices[0].message.content, `inkling-2-mini:${inkPid}:slow`);
+  assert.equal(qwen1.status, 200);
+  const qwen1Text: string = qwen1.body.choices[0].message.content;
+  assert.match(qwen1Text, /^qwen4-35b-a3b:\d+:after-switch$/);
+  const qwenPid = qwen1Text.split(":")[1]!;
+
+  // Verify strict ordering: slow inkling completed BEFORE inkling stopped and BEFORE qwen4 started!
+  const events = fs.readFileSync(eventLogFile, "utf8").trim().split("\n");
+  const inkDoneIdx = events.indexOf("req_done:inkling-2-mini:slow");
+  const inkStopIdx = events.indexOf(`stop:inkling-2-mini:${inkPid}`);
+  const qwenStartIdx = events.indexOf(`start:qwen4-35b-a3b:${qwenPid}`);
+  assert.ok(inkDoneIdx >= 0 && inkStopIdx > inkDoneIdx && qwenStartIdx > inkStopIdx, `Unexpected event order: ${events.join(" -> ")}`);
+
+  // 5. Second request for qwen4 retains the exact same loaded Qwen4 backend (no reload).
+  const qwen2 = await chat("qwen4-35b-a3b", "retained");
+  assert.equal(qwen2.status, 200);
+  assert.equal(qwen2.body.choices[0].message.content, `qwen4-35b-a3b:${qwenPid}:retained`);
+
+  // 6. Unknown model returns 404 without unloading qwen4.
+  const bad = await chat("does-not-exist", "hi");
+  assert.equal(bad.status, 404);
+
+  // 7. Inactivity unloads qwen4 back to idle automatically.
+  await new Promise((r) => setTimeout(r, 1500));
+  const idleStatus = (await (await fetch(`${url}/ping/status`)).json()) as any;
+  assert.equal(idleStatus.phase, "idle");
+  assert.equal(idleStatus.loaded, false);
+});

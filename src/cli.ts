@@ -168,7 +168,8 @@ Options:
   --router-mode <mode>    stock | balanced | fast (LAMQ split models)
   --context <tokens>      Context window size override
   --model-id <id>         Override model id exposed on /v1/models
-  --idle-timeout <min>    Unload backend after N idle minutes (0 = keep loaded)
+  --on-demand             Start idle with nothing loaded; load/swap models per request
+  --idle-timeout <min>    Unload backend after N idle minutes (default: 15 with --on-demand, 0 otherwise)
   --home <dir>            Data directory (default: ~/.ping or %LOCALAPPDATA%\\ping)
   -y, --yes               Skip interactive first-start prompt and use recommended defaults
   --wait                  Wait until ready (for 'start')
@@ -183,6 +184,8 @@ Options:
 
 Examples:
   pingd -y                                   Run the recommended model/variant without the picker
+  pingd --on-demand                          Start idle scheduler; load/switch models on request
+  pingd --on-demand --idle-timeout 10        On-demand scheduler with 10-minute idle unload
   pingd -m inkling --variant 5.4gb           Load a specific Inkling variant directly
   pingd -m qwen4 --variant 11.8gb            Load a specific Qwen4 variant directly
   pingd start -m qwen4 --variant 11.8gb      Start a specific variant in the background
@@ -204,6 +207,7 @@ function parseCommonOptions(rawArgs: string[]) {
       "router-mode": { type: "string" },
       context: { type: "string" },
       "model-id": { type: "string" },
+      "on-demand": { type: "boolean" },
       "idle-timeout": { type: "string" },
       home: { type: "string" },
       yes: { type: "boolean", short: "y" },
@@ -254,6 +258,7 @@ function parseCommonOptions(rawArgs: string[]) {
     routerMode,
     context: parseIntOpt(values.context, "context"),
     modelId: values["model-id"],
+    onDemand: Boolean(values["on-demand"]),
     idleTimeoutMin: parseIntOpt(values["idle-timeout"], "idle-timeout"),
     json: Boolean(values.json),
     quiet: Boolean(values.quiet),
@@ -293,7 +298,7 @@ async function maybeRunInteractiveSetup(
       throw new Error("pingd setup requires an interactive terminal. Pass --model and --variant instead.");
     }
   } else {
-    if (!isTty || opts.json || opts.quiet || opts.yes) return opts;
+    if (!isTty || opts.json || opts.quiet || opts.yes || opts.onDemand) return opts;
     if (hasExplicitModelSelection(opts)) return opts;
     if (readSavedConfig(paths)) return opts;
   }
@@ -475,9 +480,12 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
     console.log(JSON.stringify({ running: true, ...status }, null, 2));
     return;
   }
-  console.log(`status:   ${status.phase} (ready=${status.ready})`);
+  console.log(`status:   ${status.phase} (ready=${status.ready}${status.loaded !== undefined ? `, loaded=${status.loaded}` : ""})`);
+  if (status.onDemand) {
+    console.log(`mode:     on-demand (idle unload: ${status.idleTimeoutMin ? `${status.idleTimeoutMin}m` : "disabled"})`);
+  }
   console.log(`url:      ${status.url}/v1`);
-  console.log(`model:    ${status.modelId}${status.label ? ` (${status.label})` : ""}`);
+  console.log(`model:    ${status.label ? `${status.modelId} (${status.label})` : status.onDemand ? "none (idle — loads on demand)" : status.modelId}`);
   if (status.drafter) console.log(`drafter:  ${status.drafter}`);
   if (status.engine) console.log(`engine:   ${status.engine} (${status.device})`);
   if (status.context) console.log(`context:  ${status.context}`);
@@ -491,19 +499,22 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
           ? formatDurationMs(r.durationMs)
           : formatDurationMs(Math.max(0, Date.now() - Date.parse(r.startedAt)));
       const tag = r.stream ? " [sse]" : "";
+      const modelTag = r.model ? ` [${r.model}]` : "";
       const stateStr =
         r.state === "done"
           ? `${r.statusCode ?? 200} (${elapsed})`
           : r.state === "active"
             ? `running (${elapsed})`
-            : r.state === "retrying"
-              ? `waiting for GPU (${elapsed})`
-              : r.state === "queued"
-                ? `queued (${elapsed})`
-                : r.state === "aborted"
-                  ? `aborted (${elapsed})`
-                  : `${r.statusCode ?? "error"} (${elapsed})`;
-      console.log(`          #${r.id} ${r.method} ${r.path}${tag}  ${r.client}  ${stateStr}`);
+            : r.state === "loading"
+              ? `loading (${elapsed})`
+              : r.state === "retrying"
+                ? `waiting for GPU (${elapsed})`
+                : r.state === "queued"
+                  ? `queued (${elapsed})`
+                  : r.state === "aborted"
+                    ? `aborted (${elapsed})`
+                    : `${r.statusCode ?? "error"} (${elapsed})`;
+      console.log(`          #${r.id} ${r.method} ${r.path}${tag}${modelTag}  ${r.client}  ${stateStr}`);
     }
   }
   if (status.progress) console.log(`progress: ${renderPlainProgress(status.progress)}`);
@@ -744,17 +755,38 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
 async function cmdPineConfig(opts: ServeOptions): Promise<void> {
   const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
   if (running) {
-    const cfg = buildPineModelsConfig({
-      host: running.host,
-      port: running.port,
-      modelId: running.modelId,
-      contextWindow: running.context ?? opts.context ?? 32768,
-    });
+    const cfg = buildPineModelsConfig(
+      running.onDemand && running.availableModels && running.availableModels.length > 0
+        ? {
+            host: running.host,
+            port: running.port,
+            models: running.availableModels.map((m) => ({ id: m.id, contextWindow: m.context })),
+          }
+        : {
+            host: running.host,
+            port: running.port,
+            modelId: running.modelId,
+            contextWindow: running.context ?? opts.context ?? 32768,
+          },
+    );
     console.log(JSON.stringify(cfg, null, 2));
     return;
   }
   const paths = resolvePingPaths(opts.home);
   const hardware = await probeHardware(paths.home);
+  if (opts.onDemand) {
+    const families = listFittingFamilies(hardware, opts.engine ?? "auto");
+    const cfg = buildPineModelsConfig({
+      host: opts.host,
+      port: opts.port,
+      models: families.map((f) => ({
+        id: f.family.defaultModelId,
+        contextWindow: opts.context ?? f.recommendedVariant.defaultContext,
+      })),
+    });
+    console.log(JSON.stringify(cfg, null, 2));
+    return;
+  }
   const sel = resolveEffectiveSelection(opts, paths);
   const plan = selectPlan({
     hardware,

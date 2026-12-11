@@ -304,16 +304,21 @@ export class TerminalUI {
       ? status.engine === "lamq"
         ? `LookAtMyQuant (${status.device})`
         : `llama.cpp (${status.device})`
-      : "selecting runtime...";
+      : status.onDemand
+        ? "on-demand (auto)"
+        : "selecting runtime...";
     const modelText = status.label
-      ? `${status.label}${status.drafter ? " + drafter" : ""}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}`
-      : "selecting model...";
+      ? `${status.label}${status.drafter ? " + drafter" : ""}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}${status.phase === "idle" ? " [unloaded]" : ""}`
+      : status.onDemand
+        ? "none loaded (loads on first request)"
+        : "selecting model...";
+    const idleNote = status.idleTimeoutMin ? ` · idle unload: ${status.idleTimeoutMin}m` : "";
     const serveText = status.phase === "ready"
-      ? `${c.green(`${status.url}/v1`)}  ${c.dim(`model: ${status.modelId}`)}`
+      ? `${c.green(`${status.url}/v1`)}  ${c.dim(`model: ${status.modelId}${idleNote}`)}`
       : status.phase === "idle"
-        ? `${c.yellow(`${status.url}/v1`)}  ${c.dim("idle standby (wakes on request)")}`
+        ? `${c.yellow(`${status.url}/v1`)}  ${c.dim(status.onDemand ? `on-demand standby${idleNote}` : "idle standby (wakes on request)")}`
         : status.phase === "loading"
-          ? `loading model weights on ${status.url}...`
+          ? `loading ${status.modelId} on ${status.url}...`
           : status.phase === "restarting"
             ? c.yellow(`restarting backend (#${status.restarts})...`)
             : c.dim(`${status.url}/v1`);
@@ -381,7 +386,7 @@ export class TerminalUI {
               ? formatDurationMs(r.durationMs)
               : formatDurationMs(Math.max(0, Date.now() - Date.parse(r.startedAt)));
           const icon =
-            r.state === "active"
+            r.state === "active" || r.state === "loading"
               ? spin
               : r.state === "retrying"
                 ? c.yellow("↻")
@@ -395,17 +400,20 @@ export class TerminalUI {
           const stateText =
             r.state === "active"
               ? c.cyan(`running (${elapsed})`)
-              : r.state === "retrying"
-                ? c.yellow(`waiting for GPU (${elapsed})`)
-                : r.state === "queued"
-                  ? c.yellow(`queued (${elapsed})`)
-                  : r.state === "done"
-                    ? c.green(`${r.statusCode ?? 200}`) + c.dim(` · ${elapsed}`)
-                    : r.state === "aborted"
-                      ? c.yellow("aborted") + c.dim(` · ${elapsed}`)
-                      : c.red(`${r.statusCode ?? "err"}`) + c.dim(` · ${elapsed}`);
+              : r.state === "loading"
+                ? c.yellow(`loading (${elapsed})`)
+                : r.state === "retrying"
+                  ? c.yellow(`waiting for GPU (${elapsed})`)
+                  : r.state === "queued"
+                    ? c.yellow(`queued (${elapsed})`)
+                    : r.state === "done"
+                      ? c.green(`${r.statusCode ?? 200}`) + c.dim(` · ${elapsed}`)
+                      : r.state === "aborted"
+                        ? c.yellow("aborted") + c.dim(` · ${elapsed}`)
+                        : c.red(`${r.statusCode ?? "err"}`) + c.dim(` · ${elapsed}`);
           const streamTag = r.stream ? c.dim(" [sse]") : "";
-          return `    ${icon} ${c.dim(`#${r.id}`)}  ${r.method} ${r.path}${streamTag}  ${c.gray(r.client)}  ${stateText}`;
+          const modelTag = r.model ? `  ${c.dim(r.model)}` : "";
+          return `    ${icon} ${c.dim(`#${r.id}`)}  ${r.method} ${r.path}${streamTag}${modelTag}  ${c.gray(r.client)}  ${stateText}`;
         };
 
         for (const r of act.recent.slice(0, 5)) {
@@ -413,14 +421,22 @@ export class TerminalUI {
         }
       }
 
-      if (!hasTraffic && status.phase === "ready") {
+      if (!hasTraffic && (status.phase === "ready" || (status.phase === "idle" && status.onDemand))) {
         const pineJson = JSON.stringify(
-          buildPineModelsConfig({
-            host: status.host,
-            port: status.port,
-            modelId: status.modelId,
-            contextWindow: status.context ?? 32768,
-          }),
+          buildPineModelsConfig(
+            status.onDemand && status.availableModels && status.availableModels.length > 0
+              ? {
+                  host: status.host,
+                  port: status.port,
+                  models: status.availableModels.map((m) => ({ id: m.id, contextWindow: m.context })),
+                }
+              : {
+                  host: status.host,
+                  port: status.port,
+                  modelId: status.modelId,
+                  contextWindow: status.context ?? 32768,
+                },
+          ),
           null,
           2,
         );
@@ -562,14 +578,14 @@ export function renderWebDashboardHtml(): string {
 
   function apply(s) {
     apiUrl = s.url + "/v1";
-    modelId = s.modelId || modelId;
+    modelId = (s.loaded ? s.modelId : (s.availableModels && s.availableModels[0] ? s.availableModels[0].id : s.modelId)) || modelId;
     $("dot").className = "dot " + (s.ready ? (s.phase === "idle" ? "idle" : "ready") : s.phase === "error" ? "error" : "");
-    $("phase").textContent = s.phase;
+    $("phase").textContent = s.onDemand && s.phase === "idle" ? "idle (on-demand)" : s.phase;
     $("url").textContent = apiUrl;
     $("model").textContent = s.label
-      ? s.modelId + " (" + s.label + (s.drafter ? " + drafter" : "") + ")"
-      : s.modelId;
-    $("engine").textContent = s.engine ? s.engine + " / " + s.device + (s.context ? " · ctx " + s.context : "") : "detecting...";
+      ? s.modelId + " (" + s.label + (s.drafter ? " + drafter" : "") + (s.phase === "idle" ? ", unloaded" : "") + ")"
+      : (s.onDemand ? "none loaded (loads on demand)" : s.modelId);
+    $("engine").textContent = s.engine ? s.engine + " / " + s.device + (s.context ? " · ctx " + s.context : "") : (s.onDemand ? "on-demand" : "detecting...");
     $("hw").textContent = s.hardware ? s.hardware.gpu.name + " · " + s.hardware.totalRamGb + " GB RAM" : "probing...";
     $("mem").textContent = s.peakRamGb ? "~" + s.peakRamGb + " GB RAM · ~" + s.diskGb + " GB disk" : "—";
     if (s.activity) {

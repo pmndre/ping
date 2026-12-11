@@ -93,7 +93,8 @@ function buildServeArgs(opts: ServeOptions): string[] {
   if (opts.routerMode) args.push("--router-mode", opts.routerMode);
   if (opts.context !== undefined) args.push("--context", String(opts.context));
   if (opts.modelId) args.push("--model-id", opts.modelId);
-  if (opts.idleTimeoutMin !== undefined && opts.idleTimeoutMin > 0) {
+  if (opts.onDemand) args.push("--on-demand");
+  if (opts.idleTimeoutMin !== undefined) {
     args.push("--idle-timeout", String(opts.idleTimeoutMin));
   }
   if (opts.offline) args.push("--offline");

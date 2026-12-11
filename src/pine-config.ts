@@ -1,5 +1,12 @@
 import { DEFAULT_HOST, DEFAULT_MODEL_ID, DEFAULT_PORT } from "./types.js";
 
+export interface PineModelSpecEntry {
+  id: string;
+  contextWindow?: number;
+  images?: boolean;
+  reasoning?: boolean;
+}
+
 export interface PineModelsConfigOptions {
   providerName?: string;
   host?: string;
@@ -9,6 +16,8 @@ export interface PineModelsConfigOptions {
   contextWindow?: number;
   images?: boolean;
   reasoning?: boolean;
+  /** Optional list of models (used by on-demand scheduler mode to expose all families). */
+  models?: PineModelSpecEntry[];
 }
 
 export interface PineModelsJson {
@@ -64,6 +73,11 @@ export function buildPineModelsConfig(opts: PineModelsConfigOptions = {}): PineM
   const reasoning = opts.reasoning ?? true;
   const images = opts.images ?? false;
 
+  const entries: PineModelSpecEntry[] =
+    opts.models && opts.models.length > 0
+      ? opts.models
+      : [{ id: modelId, contextWindow, images, reasoning }];
+
   return {
     providers: {
       [providerName]: {
@@ -71,23 +85,26 @@ export function buildPineModelsConfig(opts: PineModelsConfigOptions = {}): PineM
         baseUrl,
         api: "openai-completions",
         apiKey: "none",
-        models: [
-          {
-            id: modelId,
-            contextWindow,
-            maxTokens: Math.min(8192, Math.floor(contextWindow / 2)),
-            input: images ? ["text", "image"] : ["text"],
-            ...(reasoning ? { reasoning: true, thinkingLevelMap: { ...DEFAULT_THINKING_MAP } } : {}),
+        models: entries.map((entry) => {
+          const ctx = entry.contextWindow ?? contextWindow;
+          const hasReasoning = entry.reasoning ?? reasoning;
+          const hasImages = entry.images ?? images;
+          return {
+            id: entry.id,
+            contextWindow: ctx,
+            maxTokens: Math.min(8192, Math.floor(ctx / 2)),
+            input: hasImages ? ["text", "image"] : ["text"],
+            ...(hasReasoning ? { reasoning: true, thinkingLevelMap: { ...DEFAULT_THINKING_MAP } } : {}),
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
             compat: {
               supportsStore: false,
               supportsDeveloperRole: false,
-              supportsReasoningEffort: reasoning,
-              ...(reasoning ? { thinkingFormat: "openai" as const } : {}),
+              supportsReasoningEffort: hasReasoning,
+              ...(hasReasoning ? { thinkingFormat: "openai" as const } : {}),
               maxTokensField: "max_tokens",
             },
-          },
-        ],
+          };
+        }),
       },
     },
   };

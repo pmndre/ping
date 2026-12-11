@@ -52,6 +52,43 @@ export function getModelFamily(id: ModelFamilyId): ModelFamilyInfo {
 }
 
 /**
+ * Parse an incoming OpenAI `model` field into a catalog family + optional variant.
+ * Accepts aliases (`inkling`, `qwen4`, `inkling-2-mini`, `qwen4-35b-a3b`),
+ * provider-prefixed forms (`ping/qwen4-35b-a3b`), variant suffixes
+ * (`inkling-2-mini:5.4gb`, `qwen4@14.0gb`), and exact catalog spec IDs.
+ */
+export function parseModelIdentifier(raw: string): { family: ModelFamilyId; variant?: string } | null {
+  let norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm.startsWith("ping/")) {
+    norm = norm.slice(5);
+  }
+
+  // Exact catalog ID match (e.g. "lamq-inkling-5.4gb").
+  const exactSpec = MODEL_CATALOG.find((m) => m.id === norm);
+  if (exactSpec) {
+    return { family: exactSpec.family, variant: exactSpec.variant };
+  }
+
+  let base = norm;
+  let variant: string | undefined;
+  const sepIdx = norm.search(/[:@]/);
+  if (sepIdx !== -1) {
+    base = norm.slice(0, sepIdx).trim();
+    const v = norm.slice(sepIdx + 1).trim();
+    if (v) variant = v;
+  }
+
+  if (base === "inkling" || base === "inkling-2-mini" || base === "inkling2") {
+    return { family: "inkling-2-mini", variant };
+  }
+  if (base === "qwen4" || base === "qwen4-35b-a3b" || base === "qwen") {
+    return { family: "qwen4-35b-a3b", variant };
+  }
+  return null;
+}
+
+/**
  * Verified catalog for Inkling-2-Mini and Qwen4-35B-A3B across LookAtMyQuant (LAMQ)
  * and llama.cpp (Unsloth Dynamic GGUF). Numbers are drawn from LookAtMyQuant's published cards.
  */

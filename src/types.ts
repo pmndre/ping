@@ -133,7 +133,7 @@ export interface TransferProgress {
   currentFile?: string;
 }
 
-export type RequestState = "queued" | "retrying" | "active" | "done" | "aborted" | "error";
+export type RequestState = "queued" | "loading" | "retrying" | "active" | "done" | "aborted" | "error";
 
 export interface TrackedRequest {
   id: number;
@@ -155,6 +155,16 @@ export interface ServerActivity {
   recent: TrackedRequest[];
 }
 
+export interface AvailableModelInfo {
+  id: string;
+  family: ModelFamilyId;
+  variant: string;
+  label: string;
+  context: number;
+  recommended: boolean;
+  loaded: boolean;
+}
+
 export interface PingStatus {
   ok: boolean;
   ready: boolean;
@@ -165,6 +175,10 @@ export interface PingStatus {
   port: number;
   url: string;
   modelId: string;
+  onDemand?: boolean;
+  loaded?: boolean;
+  idleTimeoutMin?: number;
+  availableModels?: AvailableModelInfo[];
   family?: ModelFamilyId;
   variant?: string;
   engine?: EngineKind;
@@ -196,7 +210,11 @@ export interface ServeOptions {
   routerMode?: RouterMode;
   context?: number;
   modelId?: string;
+  /** Start idle with nothing loaded; load/swap models on demand per request model field. */
+  onDemand?: boolean;
   idleTimeoutMin?: number;
+  /** Optional millisecond idle timeout override (mainly for programmatic/test use). */
+  idleTimeoutMs?: number;
   json?: boolean;
   quiet?: boolean;
   offline?: boolean;
@@ -219,4 +237,5 @@ export const DEFAULT_PORT = 7464;
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_MODEL_FAMILY: ModelFamilyId = "inkling-2-mini";
 export const DEFAULT_MODEL_ID = "inkling-2-mini";
+export const DEFAULT_ON_DEMAND_IDLE_MIN = 15;
 export const PACKAGE_VERSION = "0.1.0";
