@@ -11,15 +11,22 @@ import {
   selectPlan,
 } from "./catalog.js";
 import { queryRunningDaemon, readLogs, startBackgroundDaemon, stopDaemon } from "./daemon.js";
-import { isModelCached, pullHfModel } from "./download.js";
+import { pullHfModel } from "./download.js";
 import { ensureLamqRuntime } from "./engine-lamq.js";
 import { ensureLlamaRuntime } from "./engine-llama.js";
 import { probeHardware } from "./hardware.js";
+import {
+  getModelDiskState,
+  listInstalledModels,
+  pruneUnusedDrafters,
+  removeModelFiles,
+} from "./installed.js";
 import {
   ensureDir,
   type PingPaths,
   readSavedConfig,
   resolveModelDir,
+  resolveModelSpecDir,
   resolvePingPaths,
   writeSavedConfig,
 } from "./paths.js";
@@ -29,9 +36,10 @@ import { clearPidState, PingServer, writePidState } from "./server.js";
 import { formatBytes, formatDurationMs, renderPlainProgress, TerminalUI } from "./ui.js";
 import {
   DEFAULT_HOST,
+  DEFAULT_IDLE_TIMEOUT_MIN,
   DEFAULT_PORT,
   type EnginePreference,
-  type ModelFamilyId,
+  type HardwareProfile,
   type ModelFamilyPreference,
   type ModelSpec,
   PACKAGE_VERSION,
@@ -42,31 +50,29 @@ import {
   type TransferProgress,
 } from "./types.js";
 
-function rotateLogIfLarge(logFile: string, maxBytes = 5 * 1024 * 1024): void {
+function rotateLogIfLarge(logFile: string, maxBytes = 10 * 1024 * 1024): void {
   try {
-    const st = fs.statSync(logFile);
-    if (st.size > maxBytes) {
-      const prev = `${logFile}.1`;
-      try { fs.unlinkSync(prev); } catch {}
-      fs.renameSync(logFile, prev);
+    const stat = fs.statSync(logFile);
+    if (stat.size > maxBytes) {
+      fs.renameSync(logFile, `${logFile}.1`);
     }
   } catch {}
 }
 
-function removePartFiles(rootDir: string): number {
-  if (!fs.existsSync(rootDir)) return 0;
+function removePartFiles(dir: string): number {
   let removed = 0;
-  const stack = [rootDir];
+  if (!fs.existsSync(dir)) return 0;
+  const stack = [dir];
   while (stack.length > 0) {
-    const dir = stack.pop()!;
+    const cur = stack.pop()!;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(cur, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
-      const full = path.join(dir, entry.name);
+      const full = path.join(cur, entry.name);
       if (entry.isDirectory()) {
         stack.push(full);
       } else if (entry.isFile() && entry.name.endsWith(".part")) {
@@ -78,15 +84,6 @@ function removePartFiles(rootDir: string): number {
     }
   }
   return removed;
-}
-
-function modelDirForSpec(paths: PingPaths, model: ModelSpec): string {
-  return resolveModelDir(
-    paths,
-    model.repo,
-    model.subpath,
-    model.includeFiles ? model.variant : undefined,
-  );
 }
 
 function normalizeModelArg(raw: string | undefined): ModelFamilyPreference {
@@ -103,78 +100,40 @@ function normalizeModelArg(raw: string | undefined): ModelFamilyPreference {
   );
 }
 
-function hasExplicitModelSelection(opts: ServeOptions): boolean {
-  return Boolean(
-    (opts.model && opts.model !== "auto") ||
-    (opts.variant && opts.variant !== "auto") ||
-    (opts.tier && opts.tier !== "auto"),
-  );
-}
-
-function resolveEffectiveSelection(opts: ServeOptions, paths: PingPaths): {
-  model: ModelFamilyPreference;
-  variant?: string;
-  engine: EnginePreference;
-  tier: TierPreference;
-} {
-  const saved = readSavedConfig(paths);
-  const explicit = hasExplicitModelSelection(opts);
-  const engine: EnginePreference =
-    opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
-  if (explicit) {
-    return {
-      model: opts.model ?? "auto",
-      variant: opts.variant,
-      engine,
-      tier: opts.tier ?? "auto",
-    };
-  }
-  return {
-    model: saved?.model ?? "auto",
-    variant: saved?.variant,
-    engine,
-    tier: opts.tier ?? "auto",
-  };
-}
-
 function printHelp(): void {
-  console.log(`ping v${PACKAGE_VERSION} — local LookAtMyQuant & llama.cpp daemon for Pine & OpenAI clients
+  console.log(`ping v${PACKAGE_VERSION} — lightweight on-demand local AI scheduler for Pine & OpenAI clients
 
 Usage:
   pingd [command] [options]
   npx @pmndre/ping [command] [options]
 
 Commands:
-  serve         Run in the foreground (default; interactive picker on first start)
-  setup         Pick model and variant interactively and save to ~/.ping/config.json
-  start         Start as a detached background daemon
+  serve         Start the idle on-demand scheduler in the foreground (default)
+  setup         Select models to install or remove (downloads/deletes on commit)
+  endpoints     Print Pine-compatible models.json for all installed models
+  start         Start the idle scheduler as a detached background daemon
   stop          Stop the background daemon
-  status        Show live daemon status
-  doctor        Inspect hardware, disk space, and selected model/variant
-  pull          Download runtime and model without starting the server
-  models        List available models, variants that fit this machine, and cache state
-  pine-config   Print copy-pasteable Pine models.json snippet
+  status        Show live scheduler status and recent connections
+  models        List models/variants that fit this machine and install status
+  pull          Download a single model/variant non-interactively
+  rm            Remove a model (-m/--variant), temp cache (--cache), or everything (--all)
+  doctor        Inspect hardware, disk space, and installed models
   logs          Show recent daemon logs
-  rm            Delete cached models (--all wipes the entire ping home)
 
 Options:
   -p, --port <n>          Port to listen on (default: ${DEFAULT_PORT})
   --host <addr>           Bind address (default: ${DEFAULT_HOST})
-  -m, --model <id>        auto | inkling-2-mini (inkling) | qwen4-35b-a3b (qwen4)
-  --variant <name>        Specific build variant, e.g. 8.9gb, 5.4gb, 11.8gb, 3.5-17.1gb
+  --idle-timeout <min>    Unload active model after N idle minutes (default: ${DEFAULT_IDLE_TIMEOUT_MIN}, 0 = keep loaded)
+  -m, --model <id>        Model for pull/rm: auto | inkling-2-mini (inkling) | qwen4-35b-a3b (qwen4)
+  --variant <name>        Variant for pull/rm, e.g. 11.8gb, 8.9gb, 5.4gb
   --engine <kind>         auto | lamq | llama (default: auto)
-  --tier <size>           auto | tiny | small | medium | large (default: auto)
-  --tiny                  Shorthand for --tier tiny
+  --tier <size>           auto | tiny | small | medium | large (for pull)
   --router-mode <mode>    stock | balanced | fast (LAMQ split models)
   --context <tokens>      Context window size override
-  --model-id <id>         Override model id exposed on /v1/models
-  --on-demand             Start idle with nothing loaded; load/swap models per request
-  --idle-timeout <min>    Unload backend after N idle minutes (default: 15 with --on-demand, 0 otherwise)
   --home <dir>            Data directory (default: ~/.ping or %LOCALAPPDATA%\\ping)
-  -y, --yes               Skip interactive first-start prompt and use recommended defaults
   --wait                  Wait until ready (for 'start')
-  --offline               Refuse network downloads; require cached files
-  --json                  Emit machine-readable JSON / NDJSON status events
+  --offline               Refuse network downloads
+  --json                  Emit machine-readable JSON / NDJSON output
   -q, --quiet             Suppress interactive progress output
   -n, --lines <n>         Number of log lines for 'logs' (default: 60)
   --all                   Remove runtime + cache + models (for 'rm')
@@ -183,13 +142,12 @@ Options:
   -v, --version           Show version
 
 Examples:
-  pingd -y                                   Run the recommended model/variant without the picker
-  pingd --on-demand                          Start idle scheduler; load/switch models on request
-  pingd --on-demand --idle-timeout 10        On-demand scheduler with 10-minute idle unload
-  pingd -m inkling --variant 5.4gb           Load a specific Inkling variant directly
-  pingd -m qwen4 --variant 11.8gb            Load a specific Qwen4 variant directly
-  pingd start -m qwen4 --variant 11.8gb      Start a specific variant in the background
-  pingd pull -m inkling --variant 8.9gb      Download a variant without starting the server`);
+  pingd setup                                Choose models to download or remove
+  pingd                                      Start the idle scheduler
+  pingd --idle-timeout 10                    Unload active model after 10 min idle
+  pingd endpoints                            Print Pine models.json for installed models
+  pingd pull -m qwen4 --variant 11.8gb       Download a specific variant non-interactively
+  pingd rm -m inkling --variant 5.4gb        Remove a specific installed variant`);
 }
 
 function parseCommonOptions(rawArgs: string[]) {
@@ -206,11 +164,8 @@ function parseCommonOptions(rawArgs: string[]) {
       tiny: { type: "boolean" },
       "router-mode": { type: "string" },
       context: { type: "string" },
-      "model-id": { type: "string" },
-      "on-demand": { type: "boolean" },
       "idle-timeout": { type: "string" },
       home: { type: "string" },
-      yes: { type: "boolean", short: "y" },
       wait: { type: "boolean" },
       offline: { type: "boolean" },
       json: { type: "boolean" },
@@ -257,13 +212,10 @@ function parseCommonOptions(rawArgs: string[]) {
     tier,
     routerMode,
     context: parseIntOpt(values.context, "context"),
-    modelId: values["model-id"],
-    onDemand: Boolean(values["on-demand"]),
     idleTimeoutMin: parseIntOpt(values["idle-timeout"], "idle-timeout"),
     json: Boolean(values.json),
     quiet: Boolean(values.quiet),
     offline: Boolean(values.offline),
-    yes: Boolean(values.yes),
   };
 
   return {
@@ -278,78 +230,196 @@ function parseCommonOptions(rawArgs: string[]) {
   };
 }
 
-/**
- * Run the interactive two-step setup picker when:
- * - `force` is true (`pingd setup`), OR
- * - first start in an interactive TTY with no saved ~/.ping/config.json and no
- *   explicit --model/--variant/--tier/--yes flags.
- *
- * Returns updated ServeOptions, or null if the user pressed Ctrl+C.
- */
-async function maybeRunInteractiveSetup(
-  opts: ServeOptions,
-  force: boolean,
-): Promise<ServeOptions | null> {
-  const paths = resolvePingPaths(opts.home);
-  const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+async function downloadModelWithRuntime(opts: {
+  paths: PingPaths;
+  hardware: HardwareProfile;
+  model: ModelSpec;
+  enginePref: EnginePreference;
+  ensureRuntime: boolean;
+  ui: TerminalUI | null;
+  json: boolean;
+}): Promise<{ totalBytes: number; destDir: string; drafterDir?: string }> {
+  const { paths, hardware, model, enginePref, ui, json } = opts;
+  const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
+  const modelId = getModelFamily(model.family).defaultModelId;
 
-  if (force) {
-    if (!isTty) {
-      throw new Error("pingd setup requires an interactive terminal. Pass --model and --variant instead.");
+  const emit = (progress: TransferProgress) => {
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ event: "progress", model: modelId, variant: model.variant, progress })}\n`);
+      return;
     }
-  } else {
-    if (!isTty || opts.json || opts.quiet || opts.yes || opts.onDemand) return opts;
-    if (hasExplicitModelSelection(opts)) return opts;
-    if (readSavedConfig(paths)) return opts;
+    ui?.updatePull({
+      version: PACKAGE_VERSION,
+      label: model.label,
+      engine,
+      device,
+      repo: model.repo,
+      modelId,
+      progress,
+    });
+  };
+
+  if (opts.ensureRuntime) {
+    if (engine === "lamq") {
+      await ensureLamqRuntime({
+        paths,
+        device: device === "cuda" ? "cuda" : "mlx",
+        onProgress: emit,
+      });
+    } else {
+      await ensureLlamaRuntime({
+        paths,
+        hardware,
+        device,
+        onProgress: emit,
+      });
+    }
   }
 
-  ensureDir(paths.home);
+  const modelDir = resolveModelSpecDir(paths, model);
+  const result = await pullHfModel({
+    repo: model.repo,
+    subpath: model.subpath,
+    includeFiles: model.includeFiles,
+    renameSuffix: model.renameSuffix,
+    destDir: modelDir,
+    onProgress: emit,
+  });
+
+  let drafterBytes = 0;
+  let drafterDir: string | undefined;
+  if (model.drafterRepo) {
+    drafterDir = resolveModelDir(paths, model.drafterRepo);
+    const drafterResult = await pullHfModel({
+      repo: model.drafterRepo,
+      includeFiles: model.drafterFiles,
+      destDir: drafterDir,
+      onProgress: emit,
+    });
+    drafterBytes = drafterResult.totalBytes;
+  }
+
+  return { totalBytes: result.totalBytes + drafterBytes, destDir: result.destDir, drafterDir };
+}
+
+async function requireInstalledModels(opts: ServeOptions): Promise<boolean> {
+  const paths = resolvePingPaths(opts.home);
   const hardware = await probeHardware(paths.home);
-  const fixedModel: ModelFamilyId | undefined =
-    opts.model && opts.model !== "auto" ? opts.model : undefined;
+  const installed = listInstalledModels(paths, hardware, opts.engine ?? "auto", opts.context);
+  if (installed.length > 0) return true;
 
-  const choice = await runInteractiveSetup({
-    hardware,
-    paths,
-    enginePref: opts.engine ?? "auto",
-    fixedModel,
-  });
-  if (!choice) return null;
-
-  writeSavedConfig(paths, {
-    model: choice.family,
-    variant: choice.variant,
-    engine: opts.engine && opts.engine !== "auto" ? opts.engine : undefined,
-    savedAt: new Date().toISOString(),
-  });
-
-  return {
-    ...opts,
-    model: choice.family,
-    variant: choice.variant,
-  };
+  const msg = "No models installed yet. Run `pingd setup` to choose and download models (or `pingd pull`).";
+  if (opts.json) {
+    console.log(JSON.stringify({ ok: false, error: msg }));
+  } else {
+    console.error(msg);
+  }
+  process.exitCode = 1;
+  return false;
 }
 
 async function cmdSetup(opts: ServeOptions): Promise<void> {
-  const updated = await maybeRunInteractiveSetup(opts, true);
-  if (!updated) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error(
+      "pingd setup requires an interactive terminal. Use `pingd pull -m <model> --variant <name>` or `pingd rm` instead.",
+    );
+  }
+
+  const paths = resolvePingPaths(opts.home);
+  ensureDir(paths.home);
+  ensureDir(paths.modelsDir);
+  ensureDir(paths.cacheDir);
+
+  const hardware = await probeHardware(paths.home);
+  const saved = readSavedConfig(paths);
+  const enginePref: EnginePreference =
+    opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
+
+  const commit = await runInteractiveSetup({ hardware, paths, enginePref });
+  if (!commit) {
     console.log("Setup cancelled.");
     return;
   }
-  const paths = resolvePingPaths(updated.home);
-  console.log(`Saved default: ${updated.model} (${updated.variant}) -> ${paths.configFile}`);
-  console.log("Run `pingd` to start serving.");
+
+  // 1. Remove unchecked installed or partially downloaded models.
+  const removedLabels: string[] = [];
+  for (const m of commit.toRemove) {
+    if (removeModelFiles(paths, m)) {
+      removedLabels.push(`${m.family} (${m.variant})`);
+    }
+  }
+  if (removedLabels.length > 0) {
+    pruneUnusedDrafters(paths);
+    console.log(`Removed: ${removedLabels.join(", ")}`);
+  }
+
+  // 2. Download newly checked models (bootstrapping runtime once).
+  if (commit.toInstall.length > 0) {
+    const ui = !opts.json && !opts.quiet ? new TerminalUI(process.stdout) : null;
+    ui?.start();
+    try {
+      for (let i = 0; i < commit.toInstall.length; i++) {
+        const m = commit.toInstall[i]!;
+        await downloadModelWithRuntime({
+          paths,
+          hardware,
+          model: m,
+          enginePref,
+          ensureRuntime: i === 0,
+          ui,
+          json: Boolean(opts.json),
+        });
+      }
+      const last = commit.toInstall[commit.toInstall.length - 1]!;
+      const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
+      ui?.updatePull({
+        version: PACKAGE_VERSION,
+        label: `Downloaded ${commit.toInstall.length} ${commit.toInstall.length === 1 ? "model" : "models"}`,
+        engine,
+        device,
+        repo: last.repo,
+        modelId: getModelFamily(last.family).defaultModelId,
+        progress: {
+          phase: "downloading",
+          label: "done",
+          bytesDone: 1,
+          bytesTotal: 1,
+          filesDone: commit.toInstall.length,
+          filesTotal: commit.toInstall.length,
+          speedBps: 0,
+          etaSec: 0,
+          percent: 100,
+        },
+        done: true,
+      });
+    } finally {
+      ui?.finish();
+    }
+  }
+
+  // 3. Persist updated model list to ~/.ping/config.json.
+  writeSavedConfig(paths, {
+    models: commit.selected.map((m) => ({ family: m.family, variant: m.variant })),
+    engine: opts.engine && opts.engine !== "auto" ? opts.engine : saved?.engine,
+    idleTimeoutMin: opts.idleTimeoutMin ?? saved?.idleTimeoutMin,
+    savedAt: new Date().toISOString(),
+  });
+
+  if (commit.selected.length === 0) {
+    console.log("No models installed. Run `pingd setup` again whenever you want to add one.");
+  } else {
+    console.log("Ready. Run `pingd` to start the scheduler, and `pingd endpoints` for the JSON config.");
+  }
 }
 
 async function cmdServe(opts: ServeOptions): Promise<void> {
-  const effectiveOpts = await maybeRunInteractiveSetup(opts, false);
-  if (!effectiveOpts) return;
+  if (!(await requireInstalledModels(opts))) return;
 
-  const paths = resolvePingPaths(effectiveOpts.home);
+  const paths = resolvePingPaths(opts.home);
   ensureDir(paths.home);
   rotateLogIfLarge(paths.logFile);
 
-  const ui = !effectiveOpts.json && !effectiveOpts.quiet ? new TerminalUI(process.stdout) : null;
+  const ui = !opts.json && !opts.quiet ? new TerminalUI(process.stdout) : null;
   ui?.start();
 
   const logStream = fs.createWriteStream(paths.logFile, { flags: "a" });
@@ -357,10 +427,10 @@ async function cmdServe(opts: ServeOptions): Promise<void> {
     logStream.write(`${new Date().toISOString()} ${line}\n`);
   };
 
-  const server = new PingServer(effectiveOpts, {
+  const server = new PingServer(opts, {
     onLog: (line) => writeLog(line),
     onStatus: (status: PingStatus) => {
-      if (effectiveOpts.json) {
+      if (opts.json) {
         process.stdout.write(`${JSON.stringify(status)}\n`);
         return;
       }
@@ -437,23 +507,23 @@ async function waitForDaemonReady(baseUrl: string, json: boolean): Promise<void>
 }
 
 async function cmdStart(opts: ServeOptions, wait: boolean): Promise<void> {
-  const effectiveOpts = await maybeRunInteractiveSetup(opts, false);
-  if (!effectiveOpts) return;
+  if (!(await requireInstalledModels(opts))) return;
 
-  const { alreadyRunning, status, logFile } = await startBackgroundDaemon(effectiveOpts);
-  if (effectiveOpts.json && !wait) {
+  const { alreadyRunning, status, logFile } = await startBackgroundDaemon(opts);
+  if (opts.json && !wait) {
     console.log(JSON.stringify({ alreadyRunning, logFile, ...status }, null, 2));
     return;
   }
-  if (!effectiveOpts.json) {
+  if (!opts.json) {
     if (alreadyRunning) {
       console.log(`ping is already running on ${status.url}/v1 (pid ${status.pid}, phase: ${status.phase})`);
     } else {
       console.log(`ping started on ${status.url}/v1 (pid ${status.pid}, logs: ${logFile})`);
+      console.log("Run `pingd endpoints` for the Pine models.json config.");
     }
   }
   if (wait && !status.ready) {
-    await waitForDaemonReady(status.url, Boolean(effectiveOpts.json));
+    await waitForDaemonReady(status.url, Boolean(opts.json));
   }
 }
 
@@ -480,19 +550,22 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
     console.log(JSON.stringify({ running: true, ...status }, null, 2));
     return;
   }
-  console.log(`status:   ${status.phase} (ready=${status.ready}${status.loaded !== undefined ? `, loaded=${status.loaded}` : ""})`);
-  if (status.onDemand) {
-    console.log(`mode:     on-demand (idle unload: ${status.idleTimeoutMin ? `${status.idleTimeoutMin}m` : "disabled"})`);
+  console.log(`status:    ${status.phase} (ready=${status.ready}, loaded=${status.loaded})`);
+  console.log(`url:       ${status.url}/v1`);
+  console.log(`unload:    ${status.idleTimeoutMin ? `${status.idleTimeoutMin}m idle` : "disabled"}`);
+  console.log(
+    `active:    ${status.loaded && status.label ? `${status.modelId} (${status.label})` : "none (idle)"}`,
+  );
+  if (status.availableModels && status.availableModels.length > 0) {
+    console.log(
+      `installed: ${status.availableModels.map((m) => `${m.id} [${m.variant}]${m.loaded ? " *" : ""}`).join(", ")}`,
+    );
   }
-  console.log(`url:      ${status.url}/v1`);
-  console.log(`model:    ${status.label ? `${status.modelId} (${status.label})` : status.onDemand ? "none (idle — loads on demand)" : status.modelId}`);
-  if (status.drafter) console.log(`drafter:  ${status.drafter}`);
-  if (status.engine) console.log(`engine:   ${status.engine} (${status.device})`);
-  if (status.context) console.log(`context:  ${status.context}`);
-  console.log(`pid:      ${status.pid} (restarts: ${status.restarts})`);
+  if (status.engine) console.log(`engine:    ${status.engine} (${status.device})`);
+  console.log(`pid:       ${status.pid} (restarts: ${status.restarts})`);
   if (status.activity) {
     const a = status.activity;
-    console.log(`clients:  ${a.active} active, ${a.queued} queued, ${a.total} total`);
+    console.log(`clients:   ${a.active} active, ${a.queued} queued, ${a.total} total`);
     for (const r of a.recent.slice(0, 5)) {
       const elapsed =
         r.durationMs !== undefined
@@ -514,32 +587,22 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
                   : r.state === "aborted"
                     ? `aborted (${elapsed})`
                     : `${r.statusCode ?? "error"} (${elapsed})`;
-      console.log(`          #${r.id} ${r.method} ${r.path}${tag}${modelTag}  ${r.client}  ${stateStr}`);
+      console.log(`           #${r.id} ${r.method} ${r.path}${tag}${modelTag}  ${r.client}  ${stateStr}`);
     }
   }
-  if (status.progress) console.log(`progress: ${renderPlainProgress(status.progress)}`);
-  if (status.lastError) console.log(`error:    ${status.lastError}`);
+  if (status.progress) console.log(`progress:  ${renderPlainProgress(status.progress)}`);
+  if (status.lastError) console.log(`error:     ${status.lastError}`);
 }
 
 async function cmdDoctor(opts: ServeOptions): Promise<void> {
   const paths = resolvePingPaths(opts.home);
   const hardware = await probeHardware(paths.home);
   const saved = readSavedConfig(paths);
-  const sel = resolveEffectiveSelection(opts, paths);
-  const plan = selectPlan({
-    hardware,
-    model: sel.model,
-    variant: sel.variant,
-    engine: sel.engine,
-    tier: sel.tier,
-    context: opts.context,
-    routerMode: opts.routerMode,
-  });
-  const modelDir = modelDirForSpec(paths, plan.model);
-  const cached = isModelCached(modelDir);
-  const drafterDir = plan.model.drafterRepo ? resolveModelDir(paths, plan.model.drafterRepo) : null;
-  const drafterCached = drafterDir ? isModelCached(drafterDir) : false;
-  const totalDiskGb = plan.model.diskGb + (plan.model.drafterDiskGb ?? 0);
+  const enginePref: EnginePreference =
+    opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
+  const { engine, device, reason } = resolveEngineAndDevice(hardware, enginePref);
+  const installed = listInstalledModels(paths, hardware, enginePref, opts.context);
+  const recPlan = selectPlan({ hardware, engine: enginePref });
   const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
 
   const report = {
@@ -547,15 +610,12 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
     home: paths.home,
     savedConfig: saved,
     hardware,
-    plan,
-    cached,
-    drafterCached,
-    modelDir,
-    drafterDir,
-    running: running ? { pid: running.pid, phase: running.phase, url: running.url } : null,
-    diskWarning: hardware.freeDiskGb > 0 && hardware.freeDiskGb < totalDiskGb + 2 && !cached
-      ? `Low disk space: ${hardware.freeDiskGb} GB free, need ~${(totalDiskGb + 2).toFixed(1)} GB`
-      : null,
+    engine,
+    device,
+    reason,
+    recommended: { family: recPlan.family, variant: recPlan.variant, label: recPlan.model.label },
+    installed: installed.map((m) => ({ id: m.id, family: m.family, variant: m.variant, dir: m.dir })),
+    running: running ? { pid: running.pid, phase: running.phase, loaded: running.loaded, url: running.url } : null,
   };
 
   if (opts.json) {
@@ -564,126 +624,93 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
   }
 
   console.log(`ping doctor (v${PACKAGE_VERSION})`);
-  console.log(`  os/arch:   ${hardware.platform}/${hardware.arch}`);
-  console.log(`  cpu:       ${hardware.cpuModel} (${hardware.cpuCores} cores)`);
-  console.log(`  ram:       ${hardware.totalRamGb} GB`);
-  console.log(`  gpu:       ${hardware.gpu.name}${hardware.gpu.vramGb ? ` (${hardware.gpu.vramGb} GB)` : ""}`);
-  console.log(`  disk:      ${hardware.freeDiskGb} GB free at ${paths.home}`);
-  console.log(`  config:    ${saved ? `${saved.model} (${saved.variant}) via ${paths.configFile}` : "none yet (interactive picker on first start)"}`);
-  console.log(`  engine:    ${plan.engine} (${plan.device}) — ${plan.reason}`);
-  console.log(`  model:     ${plan.model.label} [${plan.variant}]`);
-  console.log(`  repo:      ${plan.model.repo}${plan.model.subpath ? `/${plan.model.subpath}` : ""}`);
-  if (plan.model.drafterRepo) {
-    console.log(`  drafter:   ${plan.model.drafterRepo} (cached: ${drafterCached ? "yes" : "no"})`);
-  }
-  console.log(`  footprint: ~${plan.model.peakRamGb} GB peak RAM, ~${totalDiskGb.toFixed(1)} GB disk (cached: ${cached ? "yes" : "no"})`);
-  console.log(`  speed:     ${plan.model.speedNote}`);
-  console.log(`  reasoning: ${plan.model.reasoningNote}`);
-  console.log(`  daemon:    ${running ? `running on ${running.url}/v1 (pid ${running.pid}, ${running.phase})` : "not running"}`);
-  if (report.diskWarning) {
-    console.log(`  warning:   ${report.diskWarning}`);
-  }
+  console.log(`  os/arch:     ${hardware.platform}/${hardware.arch}`);
+  console.log(`  cpu:         ${hardware.cpuModel} (${hardware.cpuCores} cores)`);
+  console.log(`  ram:         ${hardware.totalRamGb} GB`);
+  console.log(`  gpu:         ${hardware.gpu.name}${hardware.gpu.vramGb ? ` (${hardware.gpu.vramGb} GB)` : ""}`);
+  console.log(`  disk:        ${hardware.freeDiskGb} GB free at ${paths.home}`);
+  console.log(`  engine:      ${engine} (${device}) — ${reason}`);
+  console.log(`  recommended: ${recPlan.model.label} [${recPlan.variant}]`);
+  console.log(
+    `  installed:   ${installed.length > 0 ? installed.map((m) => `${m.id} (${m.variant})`).join(", ") : "none (run `pingd setup`)"}`,
+  );
+  console.log(
+    `  daemon:      ${running ? `running on ${running.url}/v1 (pid ${running.pid}, ${running.phase}, loaded=${running.loaded})` : "not running"}`,
+  );
 }
 
 async function cmdPull(opts: ServeOptions): Promise<void> {
-  const effectiveOpts = await maybeRunInteractiveSetup(opts, false);
-  if (!effectiveOpts) return;
-
-  const paths = resolvePingPaths(effectiveOpts.home);
+  const paths = resolvePingPaths(opts.home);
   ensureDir(paths.home);
   ensureDir(paths.modelsDir);
   ensureDir(paths.cacheDir);
 
   const hardware = await probeHardware(paths.home);
-  const sel = resolveEffectiveSelection(effectiveOpts, paths);
+  const saved = readSavedConfig(paths);
+  const enginePref: EnginePreference =
+    opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
+
   const plan = selectPlan({
     hardware,
-    model: sel.model,
-    variant: sel.variant,
-    engine: sel.engine,
-    tier: sel.tier,
-    context: effectiveOpts.context,
-    routerMode: effectiveOpts.routerMode,
+    model: opts.model,
+    variant: opts.variant,
+    engine: enginePref,
+    tier: opts.tier,
+    context: opts.context,
+    routerMode: opts.routerMode,
   });
-  const modelId = effectiveOpts.modelId ?? getModelFamily(plan.family).defaultModelId;
 
-  const ui = !effectiveOpts.json && !effectiveOpts.quiet ? new TerminalUI(process.stdout) : null;
+  const ui = !opts.json && !opts.quiet ? new TerminalUI(process.stdout) : null;
   ui?.start();
-
-  const emit = (p: TransferProgress) => {
-    if (effectiveOpts.json) {
-      process.stdout.write(`${JSON.stringify(p)}\n`);
-    } else {
-      ui?.updatePull({
-        version: PACKAGE_VERSION,
-        label: plan.model.label,
-        engine: plan.engine,
-        device: plan.device,
-        repo: plan.model.repo,
-        modelId,
-        progress: p,
-      });
-    }
-  };
-
   try {
-    if (plan.engine === "lamq") {
-      await ensureLamqRuntime({
-        paths,
-        device: plan.device === "cuda" ? "cuda" : "mlx",
-        onProgress: emit,
-      });
-    } else {
-      await ensureLlamaRuntime({
-        paths,
-        hardware,
-        device: plan.device,
-        onProgress: emit,
-      });
-    }
-
-    const modelDir = modelDirForSpec(paths, plan.model);
-    const result = await pullHfModel({
-      repo: plan.model.repo,
-      subpath: plan.model.subpath,
-      includeFiles: plan.model.includeFiles,
-      renameSuffix: plan.model.renameSuffix,
-      destDir: modelDir,
-      onProgress: emit,
+    const res = await downloadModelWithRuntime({
+      paths,
+      hardware,
+      model: plan.model,
+      enginePref,
+      ensureRuntime: true,
+      ui,
+      json: Boolean(opts.json),
     });
 
-    let drafterBytes = 0;
-    let drafterDir: string | undefined;
-    if (plan.model.drafterRepo) {
-      drafterDir = resolveModelDir(paths, plan.model.drafterRepo);
-      const drafterResult = await pullHfModel({
-        repo: plan.model.drafterRepo,
-        includeFiles: plan.model.drafterFiles,
-        destDir: drafterDir,
-        onProgress: emit,
-      });
-      drafterBytes = drafterResult.totalBytes;
-    }
+    // Update ~/.ping/config.json to include the pulled model.
+    const existing = saved?.models ?? [];
+    const key = `${plan.family}:${plan.variant}`;
+    const nextModels = existing.some((m) => `${m.family}:${m.variant}` === key)
+      ? existing
+      : [...existing, { family: plan.family, variant: plan.variant }];
+    writeSavedConfig(paths, {
+      models: nextModels,
+      engine: opts.engine && opts.engine !== "auto" ? opts.engine : saved?.engine,
+      idleTimeoutMin: opts.idleTimeoutMin ?? saved?.idleTimeoutMin,
+      savedAt: new Date().toISOString(),
+    });
 
-    const totalBytes = result.totalBytes + drafterBytes;
-
-    if (effectiveOpts.json) {
-      console.log(JSON.stringify({ ok: true, plan, destDir: result.destDir, drafterDir, totalBytes }));
+    if (opts.json) {
+      console.log(
+        JSON.stringify({
+          ok: true,
+          plan,
+          destDir: res.destDir,
+          drafterDir: res.drafterDir,
+          totalBytes: res.totalBytes,
+        }),
+      );
     } else {
       ui?.updatePull({
         version: PACKAGE_VERSION,
-        label: `${plan.model.label}${drafterDir ? " + drafter" : ""} (${formatBytes(totalBytes)})`,
+        label: `${plan.model.label}${res.drafterDir ? " + drafter" : ""} (${formatBytes(res.totalBytes)})`,
         engine: plan.engine,
         device: plan.device,
         repo: plan.model.repo,
-        modelId,
+        modelId: getModelFamily(plan.family).defaultModelId,
         progress: {
           phase: "downloading",
           label: plan.model.repo,
-          bytesDone: totalBytes,
-          bytesTotal: totalBytes,
-          filesDone: result.files.length,
-          filesTotal: result.files.length,
+          bytesDone: res.totalBytes,
+          bytesTotal: res.totalBytes,
+          filesDone: 1,
+          filesTotal: 1,
           speedBps: 0,
           etaSec: 0,
           percent: 100,
@@ -699,23 +726,29 @@ async function cmdPull(opts: ServeOptions): Promise<void> {
 async function cmdModels(opts: ServeOptions): Promise<void> {
   const paths = resolvePingPaths(opts.home);
   const hardware = await probeHardware(paths.home);
-  const { engine, device } = resolveEngineAndDevice(hardware, opts.engine ?? "auto");
-  const families = listFittingFamilies(hardware, opts.engine ?? "auto");
+  const saved = readSavedConfig(paths);
+  const enginePref: EnginePreference =
+    opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
+  const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
+  const families = listFittingFamilies(hardware, enginePref);
 
   if (opts.json) {
     const familyById = new Map(families.map((f) => [f.family.id, f]));
     const rows = MODEL_CATALOG.map((m) => {
-      const dir = modelDirForSpec(paths, m);
-      const fittingList = listFittingVariants(hardware, m.family, opts.engine ?? "auto");
+      const dir = resolveModelSpecDir(paths, m);
+      const fittingList = listFittingVariants(hardware, m.family, enginePref);
       const match = fittingList.find((v) => v.model.id === m.id);
       const fam = familyById.get(m.family);
+      const diskState = getModelDiskState(paths, m);
       return {
         ...m,
         fits: Boolean(match),
         recommended: Boolean(match?.recommended),
         familyRecommended: Boolean(fam?.recommended),
         recommendationReason: fam?.recommendationReason,
-        cached: isModelCached(dir),
+        installed: diskState === "installed",
+        partial: diskState === "partial",
+        cached: diskState === "installed",
         dir,
       };
     });
@@ -730,15 +763,20 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
       : "";
     console.log(`${f.family.name}${recTag}  [${f.family.id}] — ${f.family.params}`);
     console.log(`  ${f.family.tagline}`);
-    const variants = listFittingVariants(hardware, f.family.id, opts.engine ?? "auto");
+    const variants = listFittingVariants(hardware, f.family.id, enginePref);
     for (const v of variants) {
       const m = v.model;
-      const dir = modelDirForSpec(paths, m);
-      const cached = isModelCached(dir) ? " [cached]" : "";
+      const diskState = getModelDiskState(paths, m);
+      const stateTag =
+        diskState === "installed"
+          ? " [installed]"
+          : diskState === "partial"
+            ? " [partial]"
+            : "";
       const vRec = v.recommended ? " (recommended)" : "";
       const drafter = m.drafterDiskGb ? ` + ${Math.round(m.drafterDiskGb * 1000)} MB drafter` : "";
       console.log(
-        `  - ${m.variant.padEnd(11)} ~${String(m.peakRamGb).padStart(4)} GB RAM  ~${m.diskGb.toFixed(1).padStart(4)} GB disk${drafter}${vRec}${cached}`,
+        `  - ${m.variant.padEnd(11)} ~${String(m.peakRamGb).padStart(4)} GB RAM  ~${m.diskGb.toFixed(1).padStart(4)} GB disk${drafter}${vRec}${stateTag}`,
       );
       console.log(`      ${m.speedNote} | ${m.reasoningNote}`);
     }
@@ -746,63 +784,37 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
   }
   const exampleFamily = families[0];
   const exampleCmd = exampleFamily
-    ? `pingd -m ${exampleFamily.family.id === "inkling-2-mini" ? "inkling" : "qwen4"} --variant ${exampleFamily.recommendedVariant.variant}`
-    : "pingd -m <model> --variant <name>";
-  console.log(`Run \`pingd setup\` to save a default, or load a variant directly without the picker:`);
-  console.log(`  ${exampleCmd}   (overrides ~/.ping/config.json for that run)`);
+    ? `pingd pull -m ${exampleFamily.family.id === "inkling-2-mini" ? "inkling" : "qwen4"} --variant ${exampleFamily.recommendedVariant.variant}`
+    : "pingd pull -m <model> --variant <name>";
+  console.log("Run `pingd setup` to install or remove models interactively, or pull one directly:");
+  console.log(`  ${exampleCmd}`);
 }
 
-async function cmdPineConfig(opts: ServeOptions): Promise<void> {
+async function cmdEndpoints(opts: ServeOptions): Promise<void> {
   const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
-  if (running) {
-    const cfg = buildPineModelsConfig(
-      running.onDemand && running.availableModels && running.availableModels.length > 0
-        ? {
-            host: running.host,
-            port: running.port,
-            models: running.availableModels.map((m) => ({ id: m.id, contextWindow: m.context })),
-          }
-        : {
-            host: running.host,
-            port: running.port,
-            modelId: running.modelId,
-            contextWindow: running.context ?? opts.context ?? 32768,
-          },
-    );
-    console.log(JSON.stringify(cfg, null, 2));
-    return;
-  }
-  const paths = resolvePingPaths(opts.home);
-  const hardware = await probeHardware(paths.home);
-  if (opts.onDemand) {
-    const families = listFittingFamilies(hardware, opts.engine ?? "auto");
+  if (running && running.availableModels && running.availableModels.length > 0) {
     const cfg = buildPineModelsConfig({
-      host: opts.host,
-      port: opts.port,
-      models: families.map((f) => ({
-        id: f.family.defaultModelId,
-        contextWindow: opts.context ?? f.recommendedVariant.defaultContext,
-      })),
+      host: running.host,
+      port: running.port,
+      models: running.availableModels.map((m) => ({ id: m.id, contextWindow: m.context })),
     });
     console.log(JSON.stringify(cfg, null, 2));
     return;
   }
-  const sel = resolveEffectiveSelection(opts, paths);
-  const plan = selectPlan({
-    hardware,
-    model: sel.model,
-    variant: sel.variant,
-    engine: sel.engine,
-    tier: sel.tier,
-    context: opts.context,
-    routerMode: opts.routerMode,
-  });
-  const modelId = opts.modelId ?? getModelFamily(plan.family).defaultModelId;
+
+  const paths = resolvePingPaths(opts.home);
+  const hardware = await probeHardware(paths.home);
+  const installed = listInstalledModels(paths, hardware, opts.engine ?? "auto", opts.context);
+  if (installed.length === 0) {
+    console.error("No models installed yet. Run `pingd setup` to install models first.");
+    process.exitCode = 1;
+    return;
+  }
+
   const cfg = buildPineModelsConfig({
     host: opts.host,
     port: opts.port,
-    modelId,
-    contextWindow: plan.context,
+    models: installed.map((m) => ({ id: m.id, contextWindow: m.context })),
   });
   console.log(JSON.stringify(cfg, null, 2));
 }
@@ -818,6 +830,7 @@ function cmdLogs(opts: ServeOptions, lines: number): void {
 
 async function cmdRm(opts: ServeOptions, all: boolean, cacheOnly: boolean): Promise<void> {
   const paths = resolvePingPaths(opts.home);
+
   if (cacheOnly) {
     let removed = false;
     if (fs.existsSync(paths.cacheDir)) {
@@ -833,7 +846,47 @@ async function cmdRm(opts: ServeOptions, all: boolean, cacheOnly: boolean): Prom
     return;
   }
 
-  const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
+  // Targeted removal: `pingd rm -m <model> [--variant <name>]`
+  const hasTarget = Boolean((opts.model && opts.model !== "auto") || (opts.variant && opts.variant !== "auto"));
+  if (hasTarget && !all) {
+    const hardware = await probeHardware(paths.home);
+    const saved = readSavedConfig(paths);
+    const enginePref: EnginePreference =
+      opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
+    const { engine } = resolveEngineAndDevice(hardware, enginePref);
+
+    const matches = MODEL_CATALOG.filter((m) => {
+      if (m.engine !== engine) return false;
+      if (opts.model && opts.model !== "auto" && m.family !== opts.model) return false;
+      if (opts.variant && opts.variant !== "auto" && m.variant !== opts.variant.trim().toLowerCase()) return false;
+      return getModelDiskState(paths, m) !== "none";
+    });
+
+    if (matches.length === 0) {
+      console.log("no matching installed model found to remove");
+      return;
+    }
+
+    const removedKeys = new Set<string>();
+    for (const m of matches) {
+      if (removeModelFiles(paths, m)) {
+        removedKeys.add(`${m.family}:${m.variant}`);
+        console.log(`removed ${m.family} (${m.variant})`);
+      }
+    }
+    pruneUnusedDrafters(paths);
+
+    if (saved) {
+      writeSavedConfig(paths, {
+        ...saved,
+        models: saved.models.filter((e) => !removedKeys.has(`${e.family}:${e.variant}`)),
+        savedAt: new Date().toISOString(),
+      });
+    }
+    return;
+  }
+
+  const running = await queryRunningDaemon(opts.home, opts.port);
   if (running) {
     await stopDaemon(opts.home, opts.port);
   }
@@ -855,8 +908,12 @@ async function cmdRm(opts: ServeOptions, all: boolean, cacheOnly: boolean): Prom
       removedAny = true;
     }
   }
+  const saved = readSavedConfig(paths);
+  if (saved) {
+    writeSavedConfig(paths, { ...saved, models: [], savedAt: new Date().toISOString() });
+  }
   if (!removedAny) {
-    console.log(`nothing to remove in ${paths.home}`);
+    console.log(`no cached models at ${paths.modelsDir}`);
   }
 }
 
@@ -878,6 +935,9 @@ async function main(): Promise<void> {
     case "setup":
       await cmdSetup(parsed.serveOpts);
       break;
+    case "endpoints":
+      await cmdEndpoints(parsed.serveOpts);
+      break;
     case "start":
       await cmdStart(parsed.serveOpts, parsed.wait);
       break;
@@ -896,10 +956,6 @@ async function main(): Promise<void> {
     case "models":
       await cmdModels(parsed.serveOpts);
       break;
-    case "pine-config":
-    case "config":
-      await cmdPineConfig(parsed.serveOpts);
-      break;
     case "logs":
       cmdLogs(parsed.serveOpts, parsed.lines);
       break;
@@ -907,11 +963,12 @@ async function main(): Promise<void> {
       await cmdRm(parsed.serveOpts, parsed.all, parsed.cache);
       break;
     default:
-      throw new Error(`Unknown command "${parsed.command}". Run "pingd --help" for usage.`);
+      throw new Error(`Unknown command "${parsed.command}". Run 'pingd --help' for usage.`);
   }
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`ping error: ${msg}`);
   process.exit(1);
 });

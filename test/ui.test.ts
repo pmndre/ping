@@ -34,6 +34,7 @@ test("TerminalUI never wraps lines past terminal columns and stops ticking when 
     const baseStatus: PingStatus = {
       ok: true,
       ready: false,
+      loaded: false,
       phase: "downloading",
       version: "0.1.0",
       pid: 1234,
@@ -87,7 +88,10 @@ test("TerminalUI never wraps lines past terminal columns and stops ticking when 
     }
 
     // Transition to ready: spinner timer must stop so no extra frames are written.
-    ui.update({ ...baseStatus, ready: true, phase: "ready", progress: undefined });
+    ui.update({ ...baseStatus, ready: true, loaded: true, phase: "ready", progress: undefined });
+    const readyFrame = writes.at(-1)!.replace(ANSI_RE, "");
+    assert.match(readyFrame, /pingd endpoints/);
+    assert.doesNotMatch(readyFrame, /"openai-completions"/);
     const countAtReady = writes.length;
     await new Promise((r) => setTimeout(r, 220));
     assert.equal(writes.length, countAtReady, "Spinner kept redrawing after ready");
@@ -105,6 +109,7 @@ test("TerminalUI renders live client connections, ticks while active, and stops 
   const readyBase: PingStatus = {
     ok: true,
     ready: true,
+    loaded: true,
     phase: "ready",
     version: "0.1.0",
     pid: 1234,

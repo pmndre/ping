@@ -34,16 +34,25 @@ export {
 } from "./engine-llama.js";
 export { getFreeDiskGb, probeHardware } from "./hardware.js";
 export {
+  getModelDiskState,
+  listInstalledModels,
+  pruneUnusedDrafters,
+  removeModelFiles,
+  type InstalledModelEntry,
+  type ModelDiskState,
+} from "./installed.js";
+export {
   defaultPingHome,
   ensureDir,
   modelDirName,
   readSavedConfig,
   resolveModelDir,
+  resolveModelSpecDir,
   resolvePingPaths,
   writeSavedConfig,
 } from "./paths.js";
 export { buildPineModelsConfig, type PineModelsConfigOptions, type PineModelsJson } from "./pine-config.js";
-export { runInteractiveSetup, type PickerChoice } from "./prompt.js";
+export { runInteractiveSetup, type SetupCommit } from "./prompt.js";
 export { clearPidState, PingServer, type PingServerHooks, writePidState } from "./server.js";
 export { BackendSupervisor, findFreePort, type SupervisorOptions } from "./supervisor.js";
 export { clipAnsi, formatBytes, formatEta, renderPlainProgress, renderWebDashboardHtml, TerminalUI } from "./ui.js";

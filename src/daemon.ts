@@ -86,19 +86,14 @@ function buildServeArgs(opts: ServeOptions): string[] {
   if (opts.home) args.push("--home", opts.home);
   if (opts.host) args.push("--host", opts.host);
   if (opts.port !== undefined) args.push("--port", String(opts.port));
-  if (opts.model && opts.model !== "auto") args.push("--model", opts.model);
-  if (opts.variant && opts.variant !== "auto") args.push("--variant", opts.variant);
   if (opts.engine && opts.engine !== "auto") args.push("--engine", opts.engine);
-  if (opts.tier && opts.tier !== "auto") args.push("--tier", opts.tier);
   if (opts.routerMode) args.push("--router-mode", opts.routerMode);
   if (opts.context !== undefined) args.push("--context", String(opts.context));
-  if (opts.modelId) args.push("--model-id", opts.modelId);
-  if (opts.onDemand) args.push("--on-demand");
   if (opts.idleTimeoutMin !== undefined) {
     args.push("--idle-timeout", String(opts.idleTimeoutMin));
   }
   if (opts.offline) args.push("--offline");
-  args.push("--yes", "--quiet");
+  args.push("--quiet");
   return args;
 }
 

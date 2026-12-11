@@ -1,4 +1,3 @@
-import { buildPineModelsConfig } from "./pine-config.js";
 import type { DaemonPhase, PingStatus, TrackedRequest, TransferProgress } from "./types.js";
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -249,6 +248,7 @@ export class TerminalUI {
     const fakeStatus: PingStatus = {
       ok: true,
       ready: Boolean(opts.done),
+      loaded: Boolean(opts.done),
       phase: opts.done ? "ready" : opts.progress.phase,
       version: opts.version,
       pid: process.pid,
@@ -304,19 +304,23 @@ export class TerminalUI {
       ? status.engine === "lamq"
         ? `LookAtMyQuant (${status.device})`
         : `llama.cpp (${status.device})`
-      : status.onDemand
-        ? "on-demand (auto)"
-        : "selecting runtime...";
-    const modelText = status.label
-      ? `${status.label}${status.drafter ? " + drafter" : ""}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}${status.phase === "idle" ? " [unloaded]" : ""}`
-      : status.onDemand
-        ? "none loaded (loads on first request)"
-        : "selecting model...";
+      : "on-demand scheduler";
+    const installedList =
+      status.availableModels && status.availableModels.length > 0
+        ? status.availableModels.map((m) => m.id).join(", ")
+        : "";
+    const modelText = status.loaded && status.label
+      ? `${status.label}${status.drafter ? " + drafter" : ""}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}`
+      : installedList
+        ? `idle (0 GB loaded) · ready: ${installedList}`
+        : status.label
+          ? `${status.label}${status.drafter ? " + drafter" : ""}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}`
+          : "probing installed models...";
     const idleNote = status.idleTimeoutMin ? ` · idle unload: ${status.idleTimeoutMin}m` : "";
     const serveText = status.phase === "ready"
-      ? `${c.green(`${status.url}/v1`)}  ${c.dim(`model: ${status.modelId}${idleNote}`)}`
+      ? `${c.green(`${status.url}/v1`)}  ${c.dim(`loaded: ${status.modelId}${idleNote}`)}`
       : status.phase === "idle"
-        ? `${c.yellow(`${status.url}/v1`)}  ${c.dim(status.onDemand ? `on-demand standby${idleNote}` : "idle standby (wakes on request)")}`
+        ? `${c.yellow(`${status.url}/v1`)}  ${c.dim(`standby (loads on request${idleNote})`)}`
         : status.phase === "loading"
           ? `loading ${status.modelId} on ${status.url}...`
           : status.phase === "restarting"
@@ -369,7 +373,6 @@ export class TerminalUI {
       lines.push(`  ${c.red("Error:")} ${status.lastError.split("\n")[0]}`);
     } else if (status.phase === "ready" || status.phase === "idle") {
       const act = status.activity;
-      const hasTraffic = Boolean(act && (act.total > 0 || act.recent.length > 0));
       const summaryParts: string[] = [];
       if (act && act.active > 0) summaryParts.push(c.cyan(`${act.active} active`));
       if (act && act.queued > 0) summaryParts.push(c.yellow(`${act.queued} queued`));
@@ -421,34 +424,8 @@ export class TerminalUI {
         }
       }
 
-      if (!hasTraffic && (status.phase === "ready" || (status.phase === "idle" && status.onDemand))) {
-        const pineJson = JSON.stringify(
-          buildPineModelsConfig(
-            status.onDemand && status.availableModels && status.availableModels.length > 0
-              ? {
-                  host: status.host,
-                  port: status.port,
-                  models: status.availableModels.map((m) => ({ id: m.id, contextWindow: m.context })),
-                }
-              : {
-                  host: status.host,
-                  port: status.port,
-                  modelId: status.modelId,
-                  contextWindow: status.context ?? 32768,
-                },
-          ),
-          null,
-          2,
-        );
-        lines.push("");
-        lines.push(`  ${c.dim("Pine models.json")} ${c.gray("(copy or run `pingd pine-config`)")}:`);
-        for (const jsonLine of pineJson.split("\n")) {
-          lines.push(`  ${c.gray(jsonLine)}`);
-        }
-      }
-
       lines.push("");
-      lines.push(`  ${c.dim("Dashboard:")} ${c.cyan(status.url)}  ${c.dim("·  pingd pine-config  ·  pingd setup  ·  Ctrl+C to stop")}`);
+      lines.push(`  ${c.dim("Endpoints:")} ${c.cyan("pingd endpoints")}  ${c.dim(`·  Dashboard: ${status.url}  ·  Ctrl+C to stop`)}`);
     }
 
     // Clip every line strictly to maxCols so nothing can ever soft-wrap and break cursor math.
@@ -545,12 +522,12 @@ export function renderWebDashboardHtml(): string {
   <div id="err" class="err"></div>
   <div class="actions">
     <button id="copyBtn" type="button">Copy API URL</button>
-    <button id="copyPineBtn" type="button">Copy Pine models.json</button>
+    <button id="copyPineBtn" type="button">Copy endpoints JSON</button>
     <button id="testBtn" type="button" disabled>Send test ping</button>
   </div>
   <div id="reply"></div>
   <details>
-    <summary>Pine models.json</summary>
+    <summary>Endpoints JSON (pingd endpoints)</summary>
     <pre id="pineJson">loading...</pre>
   </details>
 </main>
@@ -563,12 +540,12 @@ export function renderWebDashboardHtml(): string {
     return (b / 1024 ** i).toFixed(i >= 3 ? 2 : 1) + " " + u[i];
   };
   let apiUrl = location.origin + "/v1";
-  let modelId = "inkling-2-mini";
+  let modelId = "";
   let pineConfigText = "";
 
   async function refreshPineConfig() {
     try {
-      const r = await fetch("/ping/pine-config");
+      const r = await fetch("/ping/endpoints");
       if (r.ok) {
         pineConfigText = JSON.stringify(await r.json(), null, 2);
         $("pineJson").textContent = pineConfigText;
@@ -578,14 +555,15 @@ export function renderWebDashboardHtml(): string {
 
   function apply(s) {
     apiUrl = s.url + "/v1";
-    modelId = (s.loaded ? s.modelId : (s.availableModels && s.availableModels[0] ? s.availableModels[0].id : s.modelId)) || modelId;
+    modelId = (s.loaded ? s.modelId : (s.availableModels && s.availableModels[0] ? s.availableModels[0].id : "")) || modelId;
     $("dot").className = "dot " + (s.ready ? (s.phase === "idle" ? "idle" : "ready") : s.phase === "error" ? "error" : "");
-    $("phase").textContent = s.onDemand && s.phase === "idle" ? "idle (on-demand)" : s.phase;
+    $("phase").textContent = s.phase;
     $("url").textContent = apiUrl;
-    $("model").textContent = s.label
-      ? s.modelId + " (" + s.label + (s.drafter ? " + drafter" : "") + (s.phase === "idle" ? ", unloaded" : "") + ")"
-      : (s.onDemand ? "none loaded (loads on demand)" : s.modelId);
-    $("engine").textContent = s.engine ? s.engine + " / " + s.device + (s.context ? " · ctx " + s.context : "") : (s.onDemand ? "on-demand" : "detecting...");
+    const avail = (s.availableModels || []).map((m) => m.id).join(", ");
+    $("model").textContent = s.loaded && s.label
+      ? s.modelId + " (" + s.label + (s.drafter ? " + drafter" : "") + ")"
+      : (avail ? "idle · installed: " + avail : "idle");
+    $("engine").textContent = s.engine ? s.engine + " / " + s.device + (s.context ? " · ctx " + s.context : "") : "on-demand scheduler";
     $("hw").textContent = s.hardware ? s.hardware.gpu.name + " · " + s.hardware.totalRamGb + " GB RAM" : "probing...";
     $("mem").textContent = s.peakRamGb ? "~" + s.peakRamGb + " GB RAM · ~" + s.diskGb + " GB disk" : "—";
     if (s.activity) {

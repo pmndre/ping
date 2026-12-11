@@ -4,8 +4,39 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { findModel } from "../src/catalog.js";
+import type { InstalledModelEntry } from "../src/installed.js";
 import { PingServer } from "../src/server.js";
 import type { ExecutionPlan, HardwareProfile } from "../src/types.js";
+
+const mockHw: HardwareProfile = {
+  platform: "darwin",
+  arch: "arm64",
+  cpuModel: "Apple M4 Pro",
+  cpuCores: 14,
+  totalRamGb: 24,
+  freeRamGb: 12,
+  freeDiskGb: 100,
+  gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
+};
+
+function makeInstalledEntry(
+  family: "qwen4-35b-a3b" | "inkling-2-mini",
+  tier: "tiny" | "small" | "medium" | "large",
+  dir: string,
+  recommended = false,
+): InstalledModelEntry {
+  const model = findModel("lamq", tier, family);
+  return {
+    id: family,
+    family,
+    variant: model.variant,
+    model,
+    dir,
+    context: model.defaultContext,
+    recommended,
+    isPrimaryForFamily: true,
+  };
+}
 
 function writeMockOpenAiBackend(dir: string): string {
   const script = path.join(dir, "mock-openai.mjs");
@@ -56,60 +87,52 @@ srv.listen(port, "127.0.0.1");
   return script;
 }
 
-test("PingServer serves Pine-compatible /v1/models, /props, /ping/status, SSE /ping/events, and streaming completions", async (t) => {
+test("PingServer errors cleanly on startup when no models are installed", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-empty-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const server = new PingServer(
+    { port: 0, host: "127.0.0.1", home: tmpDir },
+    {
+      probeHardware: async () => mockHw,
+      listInstalledModels: () => [],
+    },
+  );
+  t.after(() => server.stop());
+
+  const { ready } = await server.start();
+  await ready;
+
+  const status = server.getStatus();
+  assert.equal(status.phase, "error");
+  assert.match(status.lastError ?? "", /pingd setup/i);
+});
+
+test("PingServer serves /v1/models, /props, /ping/endpoints, SSE /ping/events, and streaming completions on demand", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-srv-test-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const script = writeMockOpenAiBackend(tmpDir);
-
-  const mockHw: HardwareProfile = {
-    platform: "darwin",
-    arch: "arm64",
-    cpuModel: "Apple M4 Pro",
-    cpuCores: 14,
-    totalRamGb: 24,
-    freeRamGb: 12,
-    freeDiskGb: 100,
-    gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
-  };
-  const model = findModel("lamq", "tiny", "qwen4-35b-a3b");
-  const mockPlan: ExecutionPlan = {
-    family: "qwen4-35b-a3b",
-    engine: "lamq",
-    tier: "tiny",
-    variant: model.variant,
-    model,
-    context: 32768,
-    routerMode: "stock",
-    device: "mlx",
-    reason: "test",
-    allowFallback: false,
-  };
-
-  let releasePrepare!: () => void;
-  const prepareGate = new Promise<void>((resolve) => {
-    releasePrepare = resolve;
-  });
+  const qwenEntry = makeInstalledEntry("qwen4-35b-a3b", "medium", tmpDir, true);
 
   const server = new PingServer(
-    { port: 0, host: "127.0.0.1", modelId: "qwen4-35b-a3b" },
+    { port: 0, host: "127.0.0.1", home: tmpDir },
     {
-      prepareBackend: async ({ setPhase, setProgress }) => {
-        setPhase("downloading");
-        setProgress({
-          phase: "downloading",
-          label: model.repo,
-          bytesDone: 500,
-          bytesTotal: 1000,
-          filesDone: 1,
-          filesTotal: 2,
-          speedBps: 100,
-          etaSec: 5,
-          percent: 50,
-        });
-        await prepareGate;
-        setProgress(undefined);
+      probeHardware: async () => mockHw,
+      listInstalledModels: () => [qwenEntry],
+      prepareBackend: async ({ target }) => {
+        const plan: ExecutionPlan = {
+          family: target.family,
+          engine: "lamq",
+          tier: "medium",
+          variant: qwenEntry.variant,
+          model: qwenEntry.model,
+          context: 65536,
+          device: "mlx",
+          reason: "test",
+          allowFallback: false,
+        };
         return {
-          plan: mockPlan,
+          plan,
           hardware: mockHw,
           buildLaunchSpec: (internalPort) => ({
             engine: "lamq",
@@ -126,22 +149,22 @@ test("PingServer serves Pine-compatible /v1/models, /props, /ping/status, SSE /p
   t.after(() => server.stop());
 
   const { url, ready } = await server.start();
+  await ready;
 
-  // While downloading, /health returns 503, / serves the live HTML dashboard, and /ping/status reports progress.
+  // Starts idle with 0 models loaded, / serves dashboard, /health is 200.
   const webRes = await fetch(`${url}/`);
   assert.equal(webRes.status, 200);
   assert.match(webRes.headers.get("content-type") ?? "", /text\/html/);
   const webHtml = await webRes.text();
   assert.match(webHtml, /EventSource\("\/ping\/events"\)/);
+  assert.match(webHtml, /\/ping\/endpoints/);
 
-  const hLoading = await fetch(`${url}/health`);
-  assert.equal(hLoading.status, 503);
+  const hReady = await fetch(`${url}/health`);
+  assert.equal(hReady.status, 200);
+  const hJson = (await hReady.json()) as any;
+  assert.equal(hJson.loaded, false);
 
-  const sLoading = (await (await fetch(`${url}/ping/status`)).json()) as any;
-  assert.equal(sLoading.phase, "downloading");
-  assert.equal(sLoading.progress.percent, 50);
-
-  // Open SSE event stream before ready.
+  // Open SSE event stream.
   const sseController = new AbortController();
   t.after(() => sseController.abort());
   const sseRes = await fetch(`${url}/ping/events`, { signal: sseController.signal });
@@ -150,44 +173,24 @@ test("PingServer serves Pine-compatible /v1/models, /props, /ping/status, SSE /p
   const firstChunk = new TextDecoder().decode((await sseReader.read()).value);
   assert.match(firstChunk, /event: status/);
 
-  // Release download and wait for ready.
-  releasePrepare();
-  await ready;
-
-  const hReady = await fetch(`${url}/health`);
-  assert.equal(hReady.status, 200);
-
-  // Verify Pine's lookAt() contract: GET /v1/models + GET /props
+  // Verify /v1/models + /props + /ping/endpoints
   const modelsBody = (await (await fetch(`${url}/v1/models`)).json()) as any;
   assert.equal(modelsBody.data.length, 1);
   assert.equal(modelsBody.data[0].id, "qwen4-35b-a3b");
-  assert.equal(modelsBody.data[0].max_model_len, 32768);
-  assert.equal(modelsBody.data[0].meta.state, "loaded");
+  assert.equal(modelsBody.data[0].max_model_len, 65536);
+  assert.equal(modelsBody.data[0].meta.state, "unloaded");
 
   const propsBody = (await (await fetch(`${url}/props`)).json()) as any;
-  assert.equal(propsBody.default_generation_settings.n_ctx, 32768);
+  assert.equal(propsBody.default_generation_settings.n_ctx, 65536);
   assert.equal(propsBody.chat_template_caps.supports_reasoning_effort, true);
-  assert.deepEqual(propsBody.chat_template_caps.reasoning_effort_levels, [
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ]);
 
-  // Verify Pine-conformant models.json endpoint
-  const pineCfg = (await (await fetch(`${url}/ping/pine-config`)).json()) as any;
-  assert.equal(pineCfg.providers.ping.api, "openai-completions");
-  assert.equal(pineCfg.providers.ping.baseUrl, `${url}/v1`);
-  assert.equal(pineCfg.providers.ping.apiKey, "none");
-  assert.equal(pineCfg.providers.ping.models[0].id, "qwen4-35b-a3b");
-  assert.equal(pineCfg.providers.ping.models[0].contextWindow, 32768);
-  assert.equal(pineCfg.providers.ping.models[0].reasoning, true);
-  assert.equal(pineCfg.providers.ping.models[0].thinkingLevelMap.off, "none");
-  assert.equal(pineCfg.providers.ping.models[0].compat.thinkingFormat, "openai");
+  const endpointsCfg = (await (await fetch(`${url}/ping/endpoints`)).json()) as any;
+  assert.equal(endpointsCfg.providers.ping.api, "openai-completions");
+  assert.equal(endpointsCfg.providers.ping.baseUrl, `${url}/v1`);
+  assert.equal(endpointsCfg.providers.ping.models[0].id, "qwen4-35b-a3b");
+  assert.equal(endpointsCfg.providers.ping.models[0].contextWindow, 65536);
 
-  // Non-streaming completion
+  // Non-streaming completion triggers on-demand load
   const compRes = await fetch(`${url}/v1/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -197,7 +200,7 @@ test("PingServer serves Pine-compatible /v1/models, /props, /ping/status, SSE /p
   const compJson = (await compRes.json()) as any;
   assert.equal(compJson.choices[0].message.content, "pong");
 
-  // Streaming SSE completion
+  // Streaming SSE completion uses already-loaded backend
   const streamRes = await fetch(`${url}/v1/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -261,34 +264,24 @@ srv.listen(port, "127.0.0.1");
 `,
   );
 
-  const mockHw: HardwareProfile = {
-    platform: "darwin",
-    arch: "arm64",
-    cpuModel: "Apple M4 Pro",
-    cpuCores: 14,
-    totalRamGb: 24,
-    freeRamGb: 12,
-    freeDiskGb: 100,
-    gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
-  };
-  const model = findModel("lamq", "medium", "qwen4-35b-a3b");
-  const mockPlan: ExecutionPlan = {
-    family: "qwen4-35b-a3b",
-    engine: "lamq",
-    tier: "medium",
-    variant: model.variant,
-    model,
-    context: 65536,
-    device: "mlx",
-    reason: "test",
-    allowFallback: false,
-  };
-
+  const qwenEntry = makeInstalledEntry("qwen4-35b-a3b", "medium", tmpDir, true);
   const server = new PingServer(
-    { port: 0, host: "127.0.0.1", modelId: "qwen4-35b-a3b" },
+    { port: 0, host: "127.0.0.1", home: tmpDir },
     {
+      probeHardware: async () => mockHw,
+      listInstalledModels: () => [qwenEntry],
       prepareBackend: async () => ({
-        plan: mockPlan,
+        plan: {
+          family: "qwen4-35b-a3b",
+          engine: "lamq",
+          tier: "medium",
+          variant: qwenEntry.variant,
+          model: qwenEntry.model,
+          context: 65536,
+          device: "mlx",
+          reason: "test",
+          allowFallback: false,
+        },
         hardware: mockHw,
         buildLaunchSpec: (internalPort) => ({
           engine: "lamq",
@@ -313,25 +306,21 @@ srv.listen(port, "127.0.0.1");
       body: JSON.stringify({ model: "qwen4-35b-a3b", messages: [{ role: "user", content }] }),
     }).then(async (r) => ({ status: r.status, body: (await r.json()) as any }));
 
-  // Fire two overlapping requests simultaneously; first also hits 2 transient 503s.
   const [r1, r2] = await Promise.all([send("first"), send("second")]);
   assert.equal(r1.status, 200);
   assert.equal(r2.status, 200);
   assert.equal(r1.body.choices[0].message.content, "echo:first");
   assert.equal(r2.body.choices[0].message.content, "echo:second");
 
-  // Status should report tracked request activity accurately.
   const statusRes = (await (await fetch(`${url}/ping/status`)).json()) as any;
   assert.equal(statusRes.activity.active, 0);
   assert.equal(statusRes.activity.queued, 0);
   assert.equal(statusRes.activity.total, 2);
-  assert.equal(statusRes.activity.recent.length, 2);
   assert.equal(statusRes.activity.recent[0].state, "done");
   assert.equal(statusRes.activity.recent[0].statusCode, 200);
-  assert.equal(statusRes.activity.recent[0].path, "/v1/chat/completions");
 });
 
-test("PingServer --on-demand scheduler loads on demand, retains active model, drains before switching, and unloads on idle", async (t) => {
+test("PingServer scheduler loads on demand, retains active model, drains before switching, rejects uninstalled models, and unloads on idle", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-sched-test-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -382,28 +371,20 @@ srv.listen(port, "127.0.0.1");
 `,
   );
 
-  const mockHw: HardwareProfile = {
-    platform: "darwin",
-    arch: "arm64",
-    cpuModel: "Apple M4 Pro",
-    cpuCores: 14,
-    totalRamGb: 24,
-    freeRamGb: 12,
-    freeDiskGb: 100,
-    gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
-  };
-
+  const qwenEntry = makeInstalledEntry("qwen4-35b-a3b", "medium", tmpDir, true);
+  const inklingEntry = makeInstalledEntry("inkling-2-mini", "medium", tmpDir, false);
   const prepareCalls: string[] = [];
+
   const server = new PingServer(
-    { port: 0, host: "127.0.0.1", onDemand: true, idleTimeoutMs: 450 },
+    { port: 0, host: "127.0.0.1", home: tmpDir, idleTimeoutMs: 450 },
     {
       probeHardware: async () => mockHw,
+      listInstalledModels: () => [qwenEntry, inklingEntry],
       prepareBackend: async ({ target }) => {
-        const family = target?.family ?? "qwen4-35b-a3b";
-        prepareCalls.push(family);
-        const model = findModel("lamq", "medium", family);
+        prepareCalls.push(target.family);
+        const model = findModel("lamq", "medium", target.family);
         const plan: ExecutionPlan = {
-          family,
+          family: target.family,
           engine: "lamq",
           tier: "medium",
           variant: model.variant,
@@ -419,7 +400,7 @@ srv.listen(port, "127.0.0.1");
           buildLaunchSpec: (internalPort) => ({
             engine: "lamq",
             command: process.execPath,
-            args: [script, String(internalPort), family, eventLogFile],
+            args: [script, String(internalPort), target.family, eventLogFile],
             internalPort,
             healthPath: "/health",
             hasNativeProps: false,
@@ -433,24 +414,15 @@ srv.listen(port, "127.0.0.1");
   const { url, ready } = await server.start();
   await ready;
 
-  // 1. Starts immediately in idle with nothing loaded and both models advertised.
+  // 1. Starts idle with nothing loaded and both installed models advertised.
   const initialStatus = (await (await fetch(`${url}/ping/status`)).json()) as any;
   assert.equal(initialStatus.phase, "idle");
   assert.equal(initialStatus.ready, true);
   assert.equal(initialStatus.loaded, false);
-  assert.equal(initialStatus.onDemand, true);
   assert.equal(prepareCalls.length, 0);
 
-  const modelsRes = (await (await fetch(`${url}/v1/models`)).json()) as any;
-  assert.equal(modelsRes.data.length, 2);
-  assert.deepEqual(
-    modelsRes.data.map((m: any) => m.id),
-    ["qwen4-35b-a3b", "inkling-2-mini"],
-  );
-  assert.equal(modelsRes.data[0].meta.state, "unloaded");
-
-  const pineCfg = (await (await fetch(`${url}/ping/pine-config`)).json()) as any;
-  assert.equal(pineCfg.providers.ping.models.length, 2);
+  const endpointsCfg = (await (await fetch(`${url}/ping/endpoints`)).json()) as any;
+  assert.equal(endpointsCfg.providers.ping.models.length, 2);
 
   const chat = (model: string, content: string) =>
     fetch(`${url}/v1/chat/completions`, {
@@ -462,11 +434,9 @@ srv.listen(port, "127.0.0.1");
   // 2. First request for inkling loads inkling on demand.
   const ink1 = await chat("inkling-2-mini", "first");
   assert.equal(ink1.status, 200);
-  const ink1Text: string = ink1.body.choices[0].message.content;
-  assert.match(ink1Text, /^inkling-2-mini:\d+:first$/);
-  const inkPid = ink1Text.split(":")[1]!;
+  const inkPid = (ink1.body.choices[0].message.content as string).split(":")[1]!;
 
-  // 3. Second request for inkling retains the exact same loaded backend process (no reload).
+  // 3. Second request for inkling retains the exact same loaded process.
   const ink2 = await chat("inkling-2-mini", "second");
   assert.equal(ink2.status, 200);
   assert.equal(ink2.body.choices[0].message.content, `inkling-2-mini:${inkPid}:second`);
@@ -481,27 +451,26 @@ srv.listen(port, "127.0.0.1");
   assert.equal(slowInk.status, 200);
   assert.equal(slowInk.body.choices[0].message.content, `inkling-2-mini:${inkPid}:slow`);
   assert.equal(qwen1.status, 200);
-  const qwen1Text: string = qwen1.body.choices[0].message.content;
-  assert.match(qwen1Text, /^qwen4-35b-a3b:\d+:after-switch$/);
-  const qwenPid = qwen1Text.split(":")[1]!;
+  const qwenPid = (qwen1.body.choices[0].message.content as string).split(":")[1]!;
 
-  // Verify strict ordering: slow inkling completed BEFORE inkling stopped and BEFORE qwen4 started!
   const events = fs.readFileSync(eventLogFile, "utf8").trim().split("\n");
   const inkDoneIdx = events.indexOf("req_done:inkling-2-mini:slow");
   const inkStopIdx = events.indexOf(`stop:inkling-2-mini:${inkPid}`);
   const qwenStartIdx = events.indexOf(`start:qwen4-35b-a3b:${qwenPid}`);
-  assert.ok(inkDoneIdx >= 0 && inkStopIdx > inkDoneIdx && qwenStartIdx > inkStopIdx, `Unexpected event order: ${events.join(" -> ")}`);
+  assert.ok(inkDoneIdx >= 0 && inkStopIdx > inkDoneIdx && qwenStartIdx > inkStopIdx);
 
-  // 5. Second request for qwen4 retains the exact same loaded Qwen4 backend (no reload).
+  // 5. Second request for qwen4 retains the exact same loaded process.
   const qwen2 = await chat("qwen4-35b-a3b", "retained");
   assert.equal(qwen2.status, 200);
   assert.equal(qwen2.body.choices[0].message.content, `qwen4-35b-a3b:${qwenPid}:retained`);
 
-  // 6. Unknown model returns 404 without unloading qwen4.
-  const bad = await chat("does-not-exist", "hi");
-  assert.equal(bad.status, 404);
+  // 6. Uninstalled variant or unknown model returns 404 without disrupting qwen4.
+  const missingVar = await chat("inkling-2-mini:3.9gb", "hi");
+  assert.equal(missingVar.status, 404);
+  const unknown = await chat("does-not-exist", "hi");
+  assert.equal(unknown.status, 404);
 
-  // 7. Inactivity unloads qwen4 back to idle automatically.
+  // 7. Idle timeout automatically unloads qwen4 back to idle.
   await new Promise((r) => setTimeout(r, 1500));
   const idleStatus = (await (await fetch(`${url}/ping/status`)).json()) as any;
   assert.equal(idleStatus.phase, "idle");

@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import http from "node:http";
-import { getModelFamily, listFittingFamilies, parseModelIdentifier, selectPlan } from "./catalog.js";
-import { isModelCached, pullHfModel } from "./download.js";
+import { getModelFamily, parseModelIdentifier, selectPlan } from "./catalog.js";
+import { isModelCached } from "./download.js";
 import { buildLamqLaunchSpec, ensureLamqRuntime } from "./engine-lamq.js";
 import { buildLlamaLaunchSpec, ensureLlamaRuntime } from "./engine-llama.js";
 import { probeHardware } from "./hardware.js";
+import { type InstalledModelEntry, listInstalledModels } from "./installed.js";
 import { ensureDir, readSavedConfig, resolveModelDir, resolvePingPaths } from "./paths.js";
 import { buildPineModelsConfig } from "./pine-config.js";
 import { BackendSupervisor } from "./supervisor.js";
@@ -14,8 +15,7 @@ import {
   type BackendLaunchSpec,
   type DaemonPhase,
   DEFAULT_HOST,
-  DEFAULT_MODEL_ID,
-  DEFAULT_ON_DEMAND_IDLE_MIN,
+  DEFAULT_IDLE_TIMEOUT_MIN,
   DEFAULT_PORT,
   type ExecutionPlan,
   type HardwareProfile,
@@ -30,7 +30,8 @@ import {
 
 export interface ModelTarget {
   family: ModelFamilyId;
-  variant?: string;
+  variant: string;
+  id: string;
 }
 
 interface PreparedTarget {
@@ -43,11 +44,13 @@ interface PreparedTarget {
 export interface PingServerHooks {
   /** Override hardware probing in tests. */
   probeHardware?: () => Promise<HardwareProfile>;
-  /** Override preparation pipeline in tests (bypasses real downloads/bootstraps). */
+  /** Override installed model discovery in tests. */
+  listInstalledModels?: (hardware: HardwareProfile) => InstalledModelEntry[];
+  /** Override backend launch preparation in tests (bypasses real runtimes). */
   prepareBackend?: (ctx: {
     setPhase: (phase: DaemonPhase, detail?: string) => void;
     setProgress: (progress?: TransferProgress) => void;
-    target?: ModelTarget;
+    target: ModelTarget;
   }) => Promise<{
     plan: ExecutionPlan;
     hardware: HardwareProfile;
@@ -57,14 +60,17 @@ export interface PingServerHooks {
   onLog?: (line: string) => void;
 }
 
-class UnknownModelError extends Error {
-  constructor(raw: string) {
-    super(`Unknown model "${raw}". Available models: qwen4-35b-a3b, inkling-2-mini`);
-    this.name = "UnknownModelError";
+class ModelNotInstalledError extends Error {
+  constructor(requested: string, installedIds: string[]) {
+    const avail = installedIds.length > 0 ? installedIds.join(", ") : "none";
+    super(
+      `Model "${requested}" is not installed. Installed models: ${avail}. Run \`pingd setup\` or \`pingd pull\` to install it.`,
+    );
+    this.name = "ModelNotInstalledError";
   }
 }
 
-const QWEN4_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function writeJson(res: http.ServerResponse, code: number, payload: unknown): void {
   const body = JSON.stringify(payload);
@@ -77,20 +83,18 @@ function writeJson(res: http.ServerResponse, code: number, payload: unknown): vo
 }
 
 /**
- * Self-contained local HTTP daemon that exposes:
- * - OpenAI-compatible `/v1/chat/completions`, `/v1/models`, `/v1/messages`, `/v1/responses`
- * - Pine-compatible `/props` (synthesized for LAMQ, forwarded/enriched for llama-server)
- * - `/health` (200 when ready/idle, 503 while bootstrapping/downloading/loading)
- * - `/ping/status` & `/ping/events` (SSE) for real-time onboarding progress in Pine
+ * Lightweight on-demand local AI scheduler:
+ * - Starts idle with 0 GB loaded; loads whichever installed model a request asks for
+ * - Retains the active model while traffic continues; drains before switching models
+ * - Automatically unloads back to idle after `idleTimeoutMin` minutes of inactivity
+ * - Exposes OpenAI-compatible `/v1/*`, `/props`, `/health`, `/ping/status`, `/ping/events`, `/ping/endpoints`
  */
 export class PingServer {
   private readonly opts: ServeOptions;
   private readonly hooks: PingServerHooks;
   private readonly host: string;
   private port: number;
-  private modelId: string;
-  private readonly explicitModelId: boolean;
-  private readonly onDemand: boolean;
+  private modelId = "idle";
   private readonly idleTimeoutMs: number;
   private readonly startedAt = new Date().toISOString();
   private server: http.Server | null = null;
@@ -116,46 +120,41 @@ export class PingServer {
     this.hooks = hooks;
     this.host = opts.host ?? DEFAULT_HOST;
     this.port = opts.port ?? DEFAULT_PORT;
-    this.explicitModelId = Boolean(opts.modelId);
-    this.onDemand = Boolean(opts.onDemand);
-    this.modelId =
-      opts.modelId ??
-      (opts.model && opts.model !== "auto"
-        ? opts.model
-        : this.onDemand
-          ? "on-demand"
-          : DEFAULT_MODEL_ID);
+
+    const saved = readSavedConfig(resolvePingPaths(opts.home));
     if (opts.idleTimeoutMs !== undefined) {
       this.idleTimeoutMs = Math.max(0, opts.idleTimeoutMs);
     } else if (opts.idleTimeoutMin !== undefined) {
       this.idleTimeoutMs = Math.max(0, opts.idleTimeoutMin) * 60_000;
-    } else if (this.onDemand) {
-      this.idleTimeoutMs = DEFAULT_ON_DEMAND_IDLE_MIN * 60_000;
+    } else if (saved?.idleTimeoutMin !== undefined) {
+      this.idleTimeoutMs = Math.max(0, saved.idleTimeoutMin) * 60_000;
     } else {
-      this.idleTimeoutMs = 0;
+      this.idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MIN * 60_000;
     }
   }
 
-  private getAvailableModels(): AvailableModelInfo[] {
+  private discoverInstalled(): InstalledModelEntry[] {
     if (!this.hardware) return [];
+    if (this.hooks.listInstalledModels) {
+      return this.hooks.listInstalledModels(this.hardware);
+    }
     const paths = resolvePingPaths(this.opts.home);
-    const saved = readSavedConfig(paths);
-    const enginePref =
-      this.opts.engine && this.opts.engine !== "auto" ? this.opts.engine : (saved?.engine ?? "auto");
-    const families = listFittingFamilies(this.hardware, enginePref);
+    return listInstalledModels(paths, this.hardware, this.opts.engine ?? "auto", this.opts.context);
+  }
+
+  private getAvailableModels(): AvailableModelInfo[] {
+    const installed = this.discoverInstalled();
     const isLoaded = Boolean(this.supervisor?.isReady);
-    return families.map((f) => {
-      const id = getModelFamily(f.family.id).defaultModelId;
-      const loadedHere = isLoaded && this.plan?.family === f.family.id;
-      const spec = loadedHere && this.plan ? this.plan.model : f.recommendedVariant;
-      const ctx = loadedHere && this.plan ? this.plan.context : (this.opts.context ?? spec.defaultContext);
+    return installed.map((entry) => {
+      const loadedHere =
+        isLoaded && this.plan?.family === entry.family && this.plan?.variant === entry.variant;
       return {
-        id,
-        family: f.family.id,
-        variant: spec.variant,
-        label: spec.label,
-        context: ctx,
-        recommended: f.recommended,
+        id: entry.id,
+        family: entry.family,
+        variant: entry.variant,
+        label: entry.model.label,
+        context: entry.context,
+        recommended: entry.recommended,
         loaded: loadedHere,
       };
     });
@@ -166,7 +165,7 @@ export class PingServer {
     const loaded = Boolean(this.supervisor?.isReady);
     const idleTimeoutMin =
       this.idleTimeoutMs > 0 ? Math.round((this.idleTimeoutMs / 60_000) * 100) / 100 : undefined;
-    const availableModels = this.onDemand ? this.getAvailableModels() : undefined;
+    const availableModels = this.getAvailableModels();
     return {
       ok: this.phase !== "error" && this.phase !== "stopping",
       ready,
@@ -176,8 +175,7 @@ export class PingServer {
       host: this.host,
       port: this.port,
       url: `http://${this.host}:${this.port}`,
-      modelId: this.modelId,
-      onDemand: this.onDemand || undefined,
+      modelId: loaded ? this.modelId : "idle",
       loaded,
       idleTimeoutMin,
       availableModels,
@@ -224,7 +222,7 @@ export class PingServer {
 
   private setPhase(phase: DaemonPhase, errorOrDetail?: string): void {
     this.phase = phase;
-    if ((phase === "ready" || (phase === "idle" && this.onDemand)) && !this.readyAt) {
+    if ((phase === "ready" || phase === "idle") && !this.readyAt) {
       this.readyAt = new Date().toISOString();
     }
     if (phase === "error") {
@@ -241,12 +239,11 @@ export class PingServer {
     this.emitStatus();
   }
 
-  /** Bind the HTTP listener immediately, then bootstrap/download/launch the backend. */
+  /** Bind HTTP immediately, probe hardware, verify at least one model is installed, and enter idle standby. */
   async start(): Promise<{ url: string; port: number; ready: Promise<void> }> {
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
-    // Allow long-running streaming completions without premature socket timeouts.
     this.server.requestTimeout = 0;
     this.server.headersTimeout = 60_000;
     this.server.keepAliveTimeout = 65_000;
@@ -277,33 +274,35 @@ export class PingServer {
   }
 
   private async initialize(): Promise<void> {
-    if (this.onDemand) {
-      const paths = resolvePingPaths(this.opts.home);
-      ensureDir(paths.home);
-      ensureDir(paths.modelsDir);
-      ensureDir(paths.cacheDir);
-      this.setPhase("probing");
-      this.hardware = this.hooks.probeHardware
-        ? await this.hooks.probeHardware()
-        : await probeHardware(paths.home);
-      this.hooks.onLog?.(
-        `on-demand scheduler ready (idle unload: ${this.idleTimeoutMs > 0 ? `${Math.round(this.idleTimeoutMs / 1000)}s` : "disabled"})`,
+    const paths = resolvePingPaths(this.opts.home);
+    ensureDir(paths.home);
+    ensureDir(paths.modelsDir);
+    ensureDir(paths.cacheDir);
+
+    this.setPhase("probing");
+    this.hardware = this.hooks.probeHardware
+      ? await this.hooks.probeHardware()
+      : await probeHardware(paths.home);
+
+    const installed = this.discoverInstalled();
+    if (installed.length === 0) {
+      throw new Error(
+        "No models installed yet. Run `pingd setup` to pick and download models (or `pingd pull`).",
       );
-      this.setPhase("idle");
-      return;
     }
 
-    const prepared = await this.prepareTarget();
-    this.activatePreparedTarget(prepared);
-    await this.supervisor!.ensureRunning();
+    this.hooks.onLog?.(
+      `scheduler ready (${installed.map((m) => `${m.id} [${m.variant}]`).join(", ")}; idle unload: ${
+        this.idleTimeoutMs > 0 ? `${Math.round(this.idleTimeoutMs / 1000)}s` : "disabled"
+      })`,
+    );
+    this.setPhase("idle");
   }
 
   private activatePreparedTarget(prepared: PreparedTarget): void {
     this.plan = prepared.plan;
     this.hardware = prepared.hardware;
-    if (!this.explicitModelId) {
-      this.modelId = prepared.modelId;
-    }
+    this.modelId = prepared.modelId;
     this.supervisor = new BackendSupervisor({
       buildLaunchSpec: prepared.buildLaunchSpec,
       idleTimeoutMs: this.idleTimeoutMs,
@@ -316,8 +315,8 @@ export class PingServer {
     });
   }
 
-  private async prepareTarget(target?: ModelTarget): Promise<PreparedTarget> {
-    const cacheKey = target ? `${target.family}:${target.variant ?? "auto"}` : "__default__";
+  private async prepareTarget(target: ModelTarget): Promise<PreparedTarget> {
+    const cacheKey = `${target.family}:${target.variant}`;
     const cached = this.preparedTargets.get(cacheKey);
     if (cached) return cached;
 
@@ -328,117 +327,74 @@ export class PingServer {
         setProgress: (pr) => this.setProgress(pr),
         target,
       });
-      const modelId = this.explicitModelId
-        ? this.modelId
-        : getModelFamily(res.plan.family).defaultModelId;
       prepared = {
         plan: res.plan,
         hardware: res.hardware,
-        modelId,
+        modelId: target.id,
         buildLaunchSpec: res.buildLaunchSpec,
       };
     } else {
       const res = await this.prepareDefaultBackend(target);
-      const modelId = this.explicitModelId
-        ? this.modelId
-        : getModelFamily(res.plan.family).defaultModelId;
       prepared = {
         plan: res.plan,
         hardware: res.hardware,
-        modelId,
+        modelId: target.id,
         buildLaunchSpec: res.buildLaunchSpec,
       };
     }
 
-    const exactKey = `${prepared.plan.family}:${prepared.plan.variant}`;
     this.preparedTargets.set(cacheKey, prepared);
-    this.preparedTargets.set(exactKey, prepared);
     return prepared;
   }
 
-  private async prepareDefaultBackend(target?: ModelTarget): Promise<{
+  private async prepareDefaultBackend(target: ModelTarget): Promise<{
     plan: ExecutionPlan;
     hardware: HardwareProfile;
     buildLaunchSpec: (internalPort: number) => BackendLaunchSpec;
   }> {
     const paths = resolvePingPaths(this.opts.home);
-    ensureDir(paths.home);
-    ensureDir(paths.modelsDir);
-    ensureDir(paths.cacheDir);
-
-    let hardware = this.hardware;
-    if (!hardware) {
-      this.setPhase("probing");
-      hardware = await probeHardware(paths.home);
-      this.hardware = hardware;
-    }
+    const hardware = this.hardware ?? (await probeHardware(paths.home));
+    this.hardware = hardware;
 
     const saved = readSavedConfig(paths);
-    const hasExplicitSelection = Boolean(
-      target ||
-      (this.opts.model && this.opts.model !== "auto") ||
-      (this.opts.variant && this.opts.variant !== "auto") ||
-      (this.opts.tier && this.opts.tier !== "auto"),
-    );
+    const enginePref =
+      this.opts.engine && this.opts.engine !== "auto" ? this.opts.engine : (saved?.engine ?? "auto");
 
-    const requestedModel = target ? target.family : (hasExplicitSelection ? this.opts.model : (saved?.model ?? this.opts.model));
-    const requestedVariant = target
-      ? (target.variant ?? (saved?.model === target.family ? saved.variant : undefined))
-      : (hasExplicitSelection ? this.opts.variant : (saved?.variant ?? this.opts.variant));
-
-    let plan = selectPlan({
+    const plan = selectPlan({
       hardware,
-      model: requestedModel,
-      variant: requestedVariant,
-      engine: this.opts.engine && this.opts.engine !== "auto" ? this.opts.engine : (saved?.engine ?? "auto"),
-      tier: target ? "auto" : this.opts.tier,
+      model: target.family,
+      variant: target.variant,
+      engine: enginePref,
       context: this.opts.context,
       routerMode: this.opts.routerMode,
     });
-    const modelId = this.explicitModelId
-      ? this.modelId
-      : getModelFamily(plan.family).defaultModelId;
-    if (!this.explicitModelId) {
-      this.modelId = modelId;
-    }
     this.plan = plan;
-    this.hooks.onLog?.(`hardware: ${hardware.platform}/${hardware.arch}, ${hardware.totalRamGb} GB RAM, GPU=${hardware.gpu.name}`);
-    this.hooks.onLog?.(`plan: ${plan.engine} (${plan.device}) -> ${plan.model.label} [${plan.reason}]`);
+    this.modelId = target.id;
+    this.hooks.onLog?.(`plan: ${plan.engine} (${plan.device}) -> ${plan.model.label} [${target.id}]`);
     this.emitStatus();
 
-    let runtimeBin: string;
+    const modelDir = resolveModelDir(
+      paths,
+      plan.model.repo,
+      plan.model.subpath,
+      plan.model.includeFiles ? plan.model.variant : undefined,
+    );
+    if (!isModelCached(modelDir)) {
+      throw new Error(
+        `Model weights for ${target.id} (${plan.variant}) are missing from ${modelDir}. Run \`pingd setup\` to re-download.`,
+      );
+    }
 
+    let runtimeBin: string;
     this.setPhase("bootstrapping");
     if (plan.engine === "lamq") {
-      try {
-        runtimeBin = await ensureLamqRuntime({
-          paths,
-          device: plan.device === "cuda" ? "cuda" : "mlx",
-          onProgress: (p) => this.setProgress(p),
-          onLog: (line) => this.hooks.onLog?.(line),
-          signal: this.abortController.signal,
-        });
-      } catch (err) {
-        if (!plan.allowFallback) throw err;
-        const msg = err instanceof Error ? err.message : String(err);
-        this.hooks.onLog?.(`LookAtMyQuant bootstrap failed (${msg}); falling back to llama.cpp`);
-        plan = selectPlan({
-          hardware,
-          model: plan.family,
-          engine: "llama",
-          tier: target ? "auto" : this.opts.tier,
-          context: this.opts.context,
-        });
-        this.plan = plan;
-        this.emitStatus();
-        runtimeBin = await ensureLlamaRuntime({
-          paths,
-          hardware,
-          device: plan.device,
-          onProgress: (p) => this.setProgress(p),
-          signal: this.abortController.signal,
-        });
-      }
+      runtimeBin = await ensureLamqRuntime({
+        paths,
+        device: plan.device === "cuda" ? "cuda" : "mlx",
+        onProgress: (p) => this.setProgress(p),
+        onLog: (line) => this.hooks.onLog?.(line),
+        signal: this.abortController.signal,
+      });
     } else {
       runtimeBin = await ensureLlamaRuntime({
         paths,
@@ -449,46 +405,10 @@ export class PingServer {
       });
     }
 
-    const modelDir = resolveModelDir(
-      paths,
-      plan.model.repo,
-      plan.model.subpath,
-      plan.model.includeFiles ? plan.model.variant : undefined,
-    );
-    const cached = isModelCached(modelDir);
-
-    if (this.opts.offline && !cached) {
-      throw new Error(`Model ${plan.model.repo} is not cached in ${modelDir} and --offline was set`);
-    }
-
-    if (!this.opts.offline) {
-      this.setPhase("downloading");
-      await pullHfModel({
-        repo: plan.model.repo,
-        subpath: plan.model.subpath,
-        includeFiles: plan.model.includeFiles,
-        renameSuffix: plan.model.renameSuffix,
-        destDir: modelDir,
-        signal: this.abortController.signal,
-        onProgress: (p) => this.setProgress(p),
-      });
-    }
-
     let drafterDir: string | undefined;
     if (plan.engine === "lamq" && plan.model.drafterRepo) {
       const targetDrafterDir = resolveModelDir(paths, plan.model.drafterRepo);
-      const drafterCached = isModelCached(targetDrafterDir);
-      if (!this.opts.offline) {
-        this.setPhase("downloading");
-        await pullHfModel({
-          repo: plan.model.drafterRepo,
-          includeFiles: plan.model.drafterFiles,
-          destDir: targetDrafterDir,
-          signal: this.abortController.signal,
-          onProgress: (p) => this.setProgress(p),
-        });
-        drafterDir = targetDrafterDir;
-      } else if (drafterCached) {
+      if (isModelCached(targetDrafterDir)) {
         drafterDir = targetDrafterDir;
       }
     }
@@ -496,34 +416,140 @@ export class PingServer {
     this.setProgress(undefined);
     this.setPhase("loading");
 
-    const finalPlan = plan;
-    const finalBin = runtimeBin;
-    const finalDrafterDir = drafterDir;
-    const finalHardware = hardware;
-
+    const backendModelId = getModelFamily(plan.family).defaultModelId;
     const buildLaunchSpec = (internalPort: number): BackendLaunchSpec => {
-      if (finalPlan.engine === "lamq") {
+      if (plan.engine === "lamq") {
         return buildLamqLaunchSpec({
-          lamqBin: finalBin,
+          lamqBin: runtimeBin,
           modelDir,
-          drafterDir: finalDrafterDir,
-          modelId,
-          plan: finalPlan,
+          drafterDir,
+          modelId: backendModelId,
+          plan,
           internalPort,
-          offline: this.opts.offline,
+          offline: true,
         });
       }
       return buildLlamaLaunchSpec({
-        llamaBin: finalBin,
+        llamaBin: runtimeBin,
         modelDir,
-        modelId,
-        plan: finalPlan,
-        hardware: finalHardware,
+        modelId: backendModelId,
+        plan,
+        hardware,
         internalPort,
       });
     };
 
-    return { plan: finalPlan, hardware: finalHardware, buildLaunchSpec };
+    return { plan, hardware, buildLaunchSpec };
+  }
+
+  private resolveTargetForRequest(rawModel?: string): ModelTarget {
+    const installed = this.discoverInstalled();
+    const installedIds = installed.map((m) => m.id);
+    if (installed.length === 0) {
+      throw new ModelNotInstalledError(rawModel || "(default)", []);
+    }
+
+    const trimmed = rawModel?.trim();
+    if (!trimmed || trimmed === "auto" || trimmed === "default") {
+      // Keep currently loaded model if still installed, else pick first installed (recommended-first).
+      if (this.plan) {
+        const current = installed.find(
+          (m) => m.family === this.plan!.family && m.variant === this.plan!.variant,
+        );
+        if (current) return { family: current.family, variant: current.variant, id: current.id };
+      }
+      const first = installed[0]!;
+      return { family: first.family, variant: first.variant, id: first.id };
+    }
+
+    // Direct match on exposed id (e.g. "qwen4-35b-a3b" or "qwen4-35b-a3b:14.0gb").
+    const normalized = trimmed.toLowerCase().replace(/^ping\//, "");
+    const direct = installed.find((m) => m.id.toLowerCase() === normalized);
+    if (direct) {
+      return { family: direct.family, variant: direct.variant, id: direct.id };
+    }
+
+    const parsed = parseModelIdentifier(trimmed);
+    if (!parsed) {
+      throw new ModelNotInstalledError(trimmed, installedIds);
+    }
+
+    if (parsed.variant) {
+      const exact = installed.find(
+        (m) => m.family === parsed.family && m.variant === parsed.variant,
+      );
+      if (exact) return { family: exact.family, variant: exact.variant, id: exact.id };
+      throw new ModelNotInstalledError(trimmed, installedIds);
+    }
+
+    // Family alias without variant: prefer currently loaded variant of that family, else primary installed.
+    if (this.plan && this.plan.family === parsed.family) {
+      const activeMatch = installed.find(
+        (m) => m.family === parsed.family && m.variant === this.plan!.variant,
+      );
+      if (activeMatch) {
+        return { family: activeMatch.family, variant: activeMatch.variant, id: activeMatch.id };
+      }
+    }
+    const familyMatch = installed.find((m) => m.family === parsed.family);
+    if (familyMatch) {
+      return { family: familyMatch.family, variant: familyMatch.variant, id: familyMatch.id };
+    }
+
+    throw new ModelNotInstalledError(trimmed, installedIds);
+  }
+
+  private isTargetLoaded(target: ModelTarget): boolean {
+    if (!this.supervisor?.isReady || !this.plan) return false;
+    return this.plan.family === target.family && this.plan.variant === target.variant;
+  }
+
+  /**
+   * Ensure the requested model is loaded and healthy.
+   * Must be called while holding the FIFO inference slot so any previous request
+   * has completed before unloading and switching backends.
+   */
+  private async ensureModelLoaded(
+    target: ModelTarget,
+    entry: TrackedRequest,
+    startedMs: number,
+  ): Promise<BackendLaunchSpec> {
+    if (this.isTargetLoaded(target) && this.supervisor?.currentSpec) {
+      return this.supervisor.currentSpec;
+    }
+
+    this.updateTrackedRequest(entry, startedMs, "loading");
+
+    // Same model was unloaded by idle timeout: wake the existing supervisor.
+    if (this.supervisor && this.plan?.family === target.family && this.plan?.variant === target.variant) {
+      this.hooks.onLog?.(`waking idle model: ${this.plan.model.label}`);
+      return this.supervisor.ensureRunning();
+    }
+
+    // Switching models (or loading for the first time):
+    // stop and unload any previous backend first to reclaim RAM/VRAM.
+    if (this.supervisor) {
+      this.hooks.onLog?.(
+        `switching model: unloading ${this.plan?.model.label ?? this.modelId} -> loading ${target.id} (${target.variant})`,
+      );
+      const prev = this.supervisor;
+      this.supervisor = null;
+      await prev.stop();
+    }
+
+    try {
+      const prepared = await this.prepareTarget(target);
+      this.activatePreparedTarget(prepared);
+      return await this.supervisor!.ensureRunning();
+    } catch (err) {
+      if (!this.supervisor) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        this.phase = "idle";
+        this.progress = undefined;
+        this.emitStatus();
+      }
+      throw err;
+    }
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -531,7 +557,6 @@ export class PingServer {
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
 
-    // CORS headers for local web / Pine desktop clients.
     res.setHeader("access-control-allow-origin", "*");
     res.setHeader("access-control-allow-headers", "authorization, content-type, x-api-key, anthropic-version");
     res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
@@ -557,25 +582,16 @@ export class PingServer {
       return;
     }
 
-    if (pathname === "/ping/pine-config" && method === "GET") {
-      const available = this.onDemand ? this.getAvailableModels() : [];
+    if (pathname === "/ping/endpoints" && method === "GET") {
+      const available = this.getAvailableModels();
       writeJson(
         res,
         200,
-        buildPineModelsConfig(
-          available.length > 0
-            ? {
-                host: this.host,
-                port: this.port,
-                models: available.map((m) => ({ id: m.id, contextWindow: m.context })),
-              }
-            : {
-                host: this.host,
-                port: this.port,
-                modelId: this.modelId,
-                contextWindow: this.plan?.context ?? 32768,
-              },
-        ),
+        buildPineModelsConfig({
+          host: this.host,
+          port: this.port,
+          models: available.map((m) => ({ id: m.id, contextWindow: m.context })),
+        }),
       );
       return;
     }
@@ -607,7 +623,6 @@ export class PingServer {
           phase: status.phase,
           model: status.loaded ? this.modelId : null,
           loaded: status.loaded,
-          onDemand: this.onDemand,
         });
       } else {
         writeJson(res, 503, {
@@ -622,57 +637,31 @@ export class PingServer {
 
     if (pathname === "/v1/models" && method === "GET") {
       const created = Math.floor(Date.parse(this.startedAt) / 1000);
-      if (this.onDemand && this.hardware) {
-        const available = this.getAvailableModels();
-        writeJson(res, 200, {
-          object: "list",
-          data: available.map((m) => {
-            const isCurrent = this.plan?.family === m.family;
-            const state = m.loaded
-              ? "loaded"
-              : isCurrent && (this.phase === "loading" || this.phase === "downloading" || this.phase === "bootstrapping")
-                ? "loading"
-                : "unloaded";
-            return {
-              id: m.id,
-              object: "model",
-              created,
-              owned_by: "pmndre-ping",
-              max_model_len: m.context,
-              context_length: m.context,
-              meta: {
-                title: m.label,
-                state,
-                variant: m.variant,
-                recommended: m.recommended,
-                on_demand: true,
-              },
-            };
-          }),
-        });
-        return;
-      }
-
-      const state = this.phase === "ready" ? "loaded" : this.phase === "idle" ? "unloaded" : "loading";
-      const ctx = this.plan?.context ?? 32768;
+      const available = this.getAvailableModels();
       writeJson(res, 200, {
         object: "list",
-        data: [
-          {
-            id: this.modelId,
+        data: available.map((m) => {
+          const isCurrent = this.plan?.family === m.family && this.plan?.variant === m.variant;
+          const state = m.loaded
+            ? "loaded"
+            : isCurrent && (this.phase === "loading" || this.phase === "bootstrapping")
+              ? "loading"
+              : "unloaded";
+          return {
+            id: m.id,
             object: "model",
             created,
             owned_by: "pmndre-ping",
-            max_model_len: ctx,
-            context_length: ctx,
+            max_model_len: m.context,
+            context_length: m.context,
             meta: {
-              title: this.plan?.model.label ?? "Qwen4-35B-A3B",
+              title: m.label,
               state,
-              engine: this.plan?.engine ?? "auto",
-              tier: this.plan?.tier ?? "auto",
+              variant: m.variant,
+              recommended: m.recommended,
             },
-          },
-        ],
+          };
+        }),
       });
       return;
     }
@@ -693,22 +682,22 @@ export class PingServer {
           // Fall through to synthesized props.
         }
       }
+      const firstAvail = this.getAvailableModels()[0];
       writeJson(res, 200, {
         default_generation_settings: {
-          n_ctx: this.plan?.context ?? 32768,
+          n_ctx: this.plan?.context ?? firstAvail?.context ?? 32768,
         },
         modalities: {
           vision: false,
         },
         chat_template_caps: {
           supports_reasoning_effort: true,
-          reasoning_effort_levels: [...QWEN4_EFFORTS],
+          reasoning_effort_levels: [...REASONING_EFFORTS],
         },
       });
       return;
     }
 
-    // All inference routes proxy to the supervised backend (POSTs go through the on-demand FIFO scheduler).
     if (pathname.startsWith("/v1/")) {
       if (method === "POST") {
         await this.proxyScheduledPost(req, res, pathname + url.search);
@@ -746,7 +735,6 @@ export class PingServer {
     };
     this.recentRequests.unshift(entry);
     if (this.recentRequests.length > 16) {
-      // Keep active/queued entries first, then newest completed entries.
       const keepActive = this.recentRequests.filter(
         (r) =>
           r.state === "active" ||
@@ -847,127 +835,6 @@ export class PingServer {
     });
   }
 
-  private resolveTargetForRequest(rawModel?: string): ModelTarget {
-    const trimmed = rawModel?.trim();
-    if (!trimmed || trimmed === "auto" || trimmed === "default") {
-      if (this.plan) {
-        return { family: this.plan.family, variant: this.plan.variant };
-      }
-      const paths = resolvePingPaths(this.opts.home);
-      const saved = readSavedConfig(paths);
-      if (this.opts.model && this.opts.model !== "auto") {
-        return { family: this.opts.model, variant: this.opts.variant };
-      }
-      if (saved?.model) {
-        return { family: saved.model, variant: saved.variant };
-      }
-      if (this.hardware) {
-        const rec = selectPlan({
-          hardware: this.hardware,
-          engine: this.opts.engine ?? "auto",
-          tier: this.opts.tier ?? "auto",
-          context: this.opts.context,
-          routerMode: this.opts.routerMode,
-        });
-        return { family: rec.family, variant: rec.variant };
-      }
-      return { family: DEFAULT_MODEL_ID };
-    }
-
-    if (this.explicitModelId && trimmed === this.modelId) {
-      if (this.plan) {
-        return { family: this.plan.family, variant: this.plan.variant };
-      }
-      const parsedOwn = parseModelIdentifier(trimmed);
-      if (parsedOwn) return parsedOwn;
-      return {
-        family: this.opts.model && this.opts.model !== "auto" ? this.opts.model : DEFAULT_MODEL_ID,
-        variant: this.opts.variant,
-      };
-    }
-
-    const parsed = parseModelIdentifier(trimmed);
-    if (!parsed) {
-      throw new UnknownModelError(trimmed);
-    }
-
-    if (parsed.variant) {
-      return parsed;
-    }
-
-    // No explicit variant suffix: preserve currently loaded variant for this family if active,
-    // or user's configured variant for this family, else let selectPlan pick the recommended one.
-    if (this.plan && this.plan.family === parsed.family) {
-      return { family: parsed.family, variant: this.plan.variant };
-    }
-    if (this.opts.model === parsed.family && this.opts.variant && this.opts.variant !== "auto") {
-      return { family: parsed.family, variant: this.opts.variant };
-    }
-    const saved = readSavedConfig(resolvePingPaths(this.opts.home));
-    if (saved?.model === parsed.family && saved.variant) {
-      return { family: parsed.family, variant: saved.variant };
-    }
-    return parsed;
-  }
-
-  private isTargetLoaded(target: ModelTarget): boolean {
-    if (!this.supervisor?.isReady || !this.plan) return false;
-    if (this.plan.family !== target.family) return false;
-    if (target.variant && this.plan.variant !== target.variant) return false;
-    return true;
-  }
-
-  /**
-   * Ensure the requested model is loaded and healthy.
-   * Must be called while holding the FIFO inference slot so any previous request
-   * has completed before unloading and switching backends.
-   */
-  private async ensureModelLoaded(
-    target: ModelTarget,
-    entry: TrackedRequest,
-    startedMs: number,
-  ): Promise<BackendLaunchSpec> {
-    if (this.isTargetLoaded(target) && this.supervisor?.currentSpec) {
-      return this.supervisor.currentSpec;
-    }
-
-    this.updateTrackedRequest(entry, startedMs, "loading");
-
-    // Same model was unloaded by idle timeout: wake the existing supervisor.
-    const sameFamily = this.plan?.family === target.family;
-    const sameVariant = !target.variant || this.plan?.variant === target.variant;
-    if (this.supervisor && sameFamily && sameVariant) {
-      this.hooks.onLog?.(`waking idle model: ${this.plan?.model.label ?? target.family}`);
-      return this.supervisor.ensureRunning();
-    }
-
-    // Switching models (or loading for the first time in on-demand mode):
-    // stop and unload any previous backend first to reclaim RAM/VRAM.
-    if (this.supervisor) {
-      this.hooks.onLog?.(
-        `switching model: unloading ${this.plan?.model.label ?? this.modelId} -> loading ${target.family}${target.variant ? ` (${target.variant})` : ""}`,
-      );
-      const prev = this.supervisor;
-      this.supervisor = null;
-      await prev.stop();
-    }
-
-    try {
-      const prepared = await this.prepareTarget(target);
-      this.activatePreparedTarget(prepared);
-      return await this.supervisor!.ensureRunning();
-    } catch (err) {
-      // Keep an on-demand scheduler alive in idle state so later valid requests still work.
-      if (this.onDemand && !this.supervisor) {
-        this.lastError = err instanceof Error ? err.message : String(err);
-        this.phase = "idle";
-        this.progress = undefined;
-        this.emitStatus();
-      }
-      throw err;
-    }
-  }
-
   private async proxyToBackend(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -978,9 +845,7 @@ export class PingServer {
         error: {
           message: this.lastError
             ? `ping failed to start: ${this.lastError}`
-            : this.onDemand
-              ? "No model currently loaded (send a POST /v1/chat/completions with a model to load on demand)"
-              : `ping is still ${this.phase} (watch /ping/status)`,
+            : "No model currently loaded (send a POST /v1/chat/completions with a model to load on demand)",
           type: "server_not_ready",
           phase: this.phase,
         },
@@ -1054,7 +919,6 @@ export class PingServer {
       }
     });
 
-    // Propagate client disconnect immediately so GPU stops generating.
     res.on("close", () => {
       if (!res.writableEnded) {
         upstreamReq.destroy();
@@ -1072,16 +936,14 @@ export class PingServer {
     res: http.ServerResponse,
     targetPath: string,
   ): Promise<void> {
-    if (this.onDemand && (this.phase === "starting" || this.phase === "probing") && this.initPromise) {
+    if ((this.phase === "starting" || this.phase === "probing") && this.initPromise) {
       await this.initPromise;
     }
 
-    if (!this.onDemand && !this.supervisor) {
+    if (this.phase === "error") {
       writeJson(res, 503, {
         error: {
-          message: this.lastError
-            ? `ping failed to start: ${this.lastError}`
-            : `ping is still ${this.phase} (watch /ping/status)`,
+          message: this.lastError ?? "ping failed to start",
           type: "server_not_ready",
           phase: this.phase,
         },
@@ -1114,8 +976,10 @@ export class PingServer {
     try {
       target = this.resolveTargetForRequest(meta?.model);
     } catch (err) {
-      if (err instanceof UnknownModelError) {
-        writeJson(res, 404, { error: { message: err.message, type: "invalid_request_error", code: "model_not_found" } });
+      if (err instanceof ModelNotInstalledError) {
+        writeJson(res, 404, {
+          error: { message: err.message, type: "invalid_request_error", code: "model_not_found" },
+        });
         return;
       }
       throw err;
@@ -1127,7 +991,7 @@ export class PingServer {
       req,
       targetPath,
       willQueue ? "queued" : needsLoad ? "loading" : "active",
-      { model: meta?.model ?? target.family, stream: meta?.stream },
+      { model: target.id, stream: meta?.stream },
     );
 
     const granted = await this.acquireInferenceSlot(res);
@@ -1148,13 +1012,12 @@ export class PingServer {
     } catch (err) {
       this.releaseInferenceSlot();
       const msg = err instanceof Error ? err.message : String(err);
-      const code = /unknown variant|not supported|only available/i.test(msg) ? 400 : 503;
-      this.updateTrackedRequest(entry, startedMs, "error", code);
+      this.updateTrackedRequest(entry, startedMs, "error", 503);
       if (!res.writableEnded && !res.headersSent) {
-        writeJson(res, code, {
+        writeJson(res, 503, {
           error: {
-            message: `Failed to load ${target.family}: ${msg}`,
-            type: code === 400 ? "invalid_request_error" : "backend_unavailable",
+            message: `Failed to load ${target.id}: ${msg}`,
+            type: "backend_unavailable",
           },
         });
       }
@@ -1306,7 +1169,6 @@ export class PingServer {
 
         if (result === "done" || clientClosed) break;
 
-        // Backend is still finishing a previously cancelled prefill; wait briefly and retry.
         attempt += 1;
         this.updateTrackedRequest(entry, startedMs, "retrying");
         const delayMs = Math.min(1500, 250 * attempt);

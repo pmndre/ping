@@ -101,10 +101,15 @@ export interface ExecutionPlan {
   allowFallback: boolean;
 }
 
-export interface SavedConfig {
-  model: ModelFamilyId;
+export interface SavedModelEntry {
+  family: ModelFamilyId;
   variant: string;
+}
+
+export interface SavedConfig {
+  models: SavedModelEntry[];
   engine?: EnginePreference;
+  idleTimeoutMin?: number;
   savedAt: string;
 }
 
@@ -175,8 +180,7 @@ export interface PingStatus {
   port: number;
   url: string;
   modelId: string;
-  onDemand?: boolean;
-  loaded?: boolean;
+  loaded: boolean;
   idleTimeoutMin?: number;
   availableModels?: AvailableModelInfo[];
   family?: ModelFamilyId;
@@ -210,15 +214,12 @@ export interface ServeOptions {
   routerMode?: RouterMode;
   context?: number;
   modelId?: string;
-  /** Start idle with nothing loaded; load/swap models on demand per request model field. */
-  onDemand?: boolean;
   idleTimeoutMin?: number;
   /** Optional millisecond idle timeout override (mainly for programmatic/test use). */
   idleTimeoutMs?: number;
   json?: boolean;
   quiet?: boolean;
   offline?: boolean;
-  yes?: boolean;
 }
 
 export interface BackendLaunchSpec {
@@ -237,5 +238,5 @@ export const DEFAULT_PORT = 7464;
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_MODEL_FAMILY: ModelFamilyId = "inkling-2-mini";
 export const DEFAULT_MODEL_ID = "inkling-2-mini";
-export const DEFAULT_ON_DEMAND_IDLE_MIN = 15;
+export const DEFAULT_IDLE_TIMEOUT_MIN = 15;
 export const PACKAGE_VERSION = "0.1.0";

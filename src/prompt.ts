@@ -3,26 +3,23 @@ import {
   listFittingVariants,
   resolveEngineAndDevice,
 } from "./catalog.js";
-import { isModelCached } from "./download.js";
-import { type PingPaths, resolveModelDir } from "./paths.js";
-import type {
-  EnginePreference,
-  HardwareProfile,
-  ModelFamilyId,
-  ModelSpec,
-} from "./types.js";
+import { getModelDiskState, type ModelDiskState } from "./installed.js";
+import type { PingPaths } from "./paths.js";
+import type { EnginePreference, HardwareProfile, ModelSpec } from "./types.js";
 import { clipAnsi } from "./ui.js";
 
-export interface PickerChoice {
-  family: ModelFamilyId;
-  variant: string;
-  model: ModelSpec;
+export interface SetupCommit {
+  selected: ModelSpec[];
+  toInstall: ModelSpec[];
+  toRemove: ModelSpec[];
 }
 
-interface SelectItem<T> {
-  value: T;
-  title: string;
-  badge?: string;
+interface MultiItem {
+  model: ModelSpec;
+  groupTitle: string;
+  diskState: ModelDiskState;
+  recommendedVariant: boolean;
+  recommendedFamily: boolean;
   meta: string;
   details: string[];
 }
@@ -36,142 +33,193 @@ function colors(enabled: boolean) {
     cyan: wrap("\x1b[36m"),
     green: wrap("\x1b[32m"),
     yellow: wrap("\x1b[33m"),
+    red: wrap("\x1b[31m"),
     gray: wrap("\x1b[90m"),
   };
 }
 
-function modelDirForSpec(paths: PingPaths, model: ModelSpec): string {
-  return resolveModelDir(
-    paths,
-    model.repo,
-    model.subpath,
-    model.includeFiles ? model.variant : undefined,
-  );
-}
-
 /**
- * Interactive single-select list rendered with flicker-free ANSI redraws and
- * automatic viewport scrolling when the list is taller than the terminal.
- * Supports Up/Down, j/k, PageUp/PageDown, 1-9, Enter, Esc/Backspace (back), and Ctrl+C (cancel).
+ * Interactive single-screen multi-select manager for `pingd setup`.
+ *
+ * - Groups all fitting variants by model family (hardware-recommended first).
+ * - Pre-checks currently installed (or partially downloaded) models; on a fresh
+ *   machine with nothing installed, pre-checks the hardware-recommended variant.
+ * - Space toggles selection; Enter commits (downloads newly checked models and
+ *   deletes unchecked installed/partial models); Ctrl+C or Esc cancels.
  */
-async function promptSelect<T>(opts: {
-  headerLines: string[];
-  question: string;
-  items: SelectItem<T>[];
-  allowBack?: boolean;
-  reservedRows?: number;
+export async function runInteractiveSetup(opts: {
+  hardware: HardwareProfile;
+  paths: PingPaths;
+  enginePref?: EnginePreference;
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
-}): Promise<{ action: "select"; value: T } | { action: "back" } | { action: "cancel" }> {
+}): Promise<SetupCommit | null> {
+  const { hardware, paths, enginePref = "auto" } = opts;
   const stdin = opts.stdin ?? process.stdin;
   const stdout = opts.stdout ?? process.stdout;
   const useColor = process.env.NO_COLOR === undefined && Boolean(stdout.isTTY);
   const c = colors(useColor);
+  const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
+  const engineLabel = engine === "lamq" ? `LookAtMyQuant (${device})` : `llama.cpp (${device})`;
+
+  const families = listFittingFamilies(hardware, enginePref);
+  const items: MultiItem[] = [];
+
+  for (const f of families) {
+    const recNote = f.recommended
+      ? ` ${c.green("(recommended)")}${f.recommendationReason ? c.dim(` — ${f.recommendationReason}`) : ""}`
+      : "";
+    const groupTitle = `${c.bold(f.family.name)} ${c.dim(`[${f.family.id}]`)}${recNote}`;
+    const variants = listFittingVariants(hardware, f.family.id, enginePref);
+    for (const v of variants) {
+      const m = v.model;
+      const diskState = getModelDiskState(paths, m);
+      const drafterSuffix = m.drafterDiskGb ? ` + ${Math.round(m.drafterDiskGb * 1000)} MB drafter` : "";
+      items.push({
+        model: m,
+        groupTitle,
+        diskState,
+        recommendedVariant: v.recommended,
+        recommendedFamily: f.recommended,
+        meta: `~${m.peakRamGb} GB RAM · ${m.diskGb.toFixed(1)} GB disk${drafterSuffix}`,
+        details: [
+          m.summary,
+          `Speed: ${m.speedNote}  ·  Reasoning: ${m.reasoningNote}`,
+        ],
+      });
+    }
+  }
+
+  if (items.length === 0) {
+    throw new Error("No compatible model variants found for this hardware.");
+  }
+
+  // Pre-check all installed or partially downloaded variants.
+  // On a fresh machine (none installed/partial), pre-check the #1 hardware-recommended pick.
+  const checked = new Set<string>();
+  for (const item of items) {
+    if (item.diskState === "installed" || item.diskState === "partial") {
+      checked.add(item.model.id);
+    }
+  }
+  if (checked.size === 0) {
+    checked.add(items[0]!.model.id);
+  }
+
+  const hwBanner = `${c.bold("ping")} ${c.dim("setup")}  ${c.gray("·")}  ${hardware.gpu.name} · ${hardware.totalRamGb} GB RAM · ${hardware.freeDiskGb} GB free · ${c.cyan(engineLabel)}`;
+  const initialCols = Math.max(36, (stdout.columns || 80) - 1);
+  stdout.write(`${clipAnsi(hwBanner, initialCols)}\n\n`);
 
   let cursor = 0;
-  let scrollOffset = 0;
+  let scrollTop = 0;
   let renderedLines = 0;
 
-  const itemHeight = (idx: number) => 1 + opts.items[idx]!.details.length;
-  const sliceHeight = (start: number, end: number) => {
-    let total = 0;
-    for (let i = start; i <= end; i++) {
-      total += itemHeight(i);
-      if (i > start) total += 1; // blank separator between items
+  const computeCommit = (): SetupCommit => {
+    const selected: ModelSpec[] = [];
+    const toInstall: ModelSpec[] = [];
+    const toRemove: ModelSpec[] = [];
+    for (const item of items) {
+      const isChecked = checked.has(item.model.id);
+      if (isChecked) {
+        selected.push(item.model);
+        if (item.diskState !== "installed") {
+          toInstall.push(item.model);
+        }
+      } else if (item.diskState === "installed" || item.diskState === "partial") {
+        toRemove.push(item.model);
+      }
     }
-    return total;
+    return { selected, toInstall, toRemove };
   };
 
-  const fitEnd = (start: number, budget: number): number => {
-    let end = start;
-    while (end + 1 < opts.items.length && sliceHeight(start, end + 1) <= budget) {
-      end += 1;
-    }
-    return end;
-  };
-
-  const render = (finalSelection?: SelectItem<T>) => {
+  const render = (committed?: SetupCommit) => {
     const maxCols = Math.max(36, (stdout.columns || 80) - 1);
-    const termRows = Math.max(12, stdout.rows || 24);
-    const maxBlockRows = Math.max(8, termRows - (opts.reservedRows ?? 3) - 1);
+    const maxRows = Math.max(10, (stdout.rows || 24) - 4);
     const lines: string[] = [];
 
-    for (const h of opts.headerLines) {
-      lines.push(h);
-    }
-
-    if (finalSelection) {
-      lines.push(`${c.green("✓")} ${c.bold(opts.question)}  ${c.cyan(finalSelection.title)}`);
+    if (committed) {
+      const summary =
+        committed.selected.length > 0
+          ? committed.selected.map((m) => `${m.family} (${m.variant})`).join(", ")
+          : "none";
+      lines.push(`${c.green("✓")} ${c.bold("Models:")} ${c.cyan(summary)}`);
     } else {
-      const n = opts.items.length;
-      const fullHeight = opts.headerLines.length + 4 + sliceHeight(0, n - 1);
-      const scrollable = fullHeight > maxBlockRows;
+      const posBadge = items.length > 1 ? ` ${c.gray(`[${cursor + 1}/${items.length}]`)}` : "";
+      lines.push(`${c.cyan("?")} ${c.bold("Select models to install or remove:")}${posBadge}`);
 
-      let start = 0;
-      let end = n - 1;
+      // Reserve room for question(1), focused details(3), pending line(1), nav(1), indicators(2), group headers(2).
+      const detailOverhead = 9;
+      const maxVisible = Math.max(3, Math.min(items.length, maxRows - detailOverhead));
 
-      if (scrollable) {
-        // Reserve: headerLines + question(1) + top indicator(1) + bottom indicator(1) + blank(1) + nav(1)
-        const availItemRows = Math.max(itemHeight(cursor), maxBlockRows - opts.headerLines.length - 5);
+      if (cursor < scrollTop) {
+        scrollTop = cursor;
+      } else if (cursor >= scrollTop + maxVisible) {
+        scrollTop = cursor - maxVisible + 1;
+      }
+      scrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, items.length - maxVisible)));
 
-        if (cursor < scrollOffset) {
-          scrollOffset = cursor;
-        }
-        end = fitEnd(scrollOffset, availItemRows);
-        while (cursor > end && scrollOffset < cursor) {
-          scrollOffset += 1;
-          end = fitEnd(scrollOffset, availItemRows);
-        }
-        // Pull scrollOffset up when near the end so the viewport stays filled.
-        while (end === n - 1 && scrollOffset > 0 && sliceHeight(scrollOffset - 1, end) <= availItemRows) {
-          scrollOffset -= 1;
-        }
-        start = scrollOffset;
-      } else {
-        scrollOffset = 0;
+      const endIdx = Math.min(items.length, scrollTop + maxVisible);
+      const hiddenAbove = scrollTop;
+      const hiddenBelow = items.length - endIdx;
+
+      if (hiddenAbove > 0) {
+        lines.push(`  ${c.gray(`▲ ${hiddenAbove} more above`)}`);
       }
 
-      const posTag = scrollable ? ` ${c.dim(`[${cursor + 1}/${n}]`)}` : "";
-      lines.push(`${c.cyan("?")} ${c.bold(opts.question)}${posTag}`);
-
-      if (scrollable) {
-        lines.push(
-          start > 0 ? `  ${c.gray(`▲ ${start} more above`)}` : "",
-        );
-      } else {
-        lines.push("");
-      }
-
-      for (let idx = start; idx <= end; idx++) {
-        const item = opts.items[idx]!;
-        const active = idx === cursor;
+      let lastGroup = "";
+      for (let i = scrollTop; i < endIdx; i++) {
+        const item = items[i]!;
+        if (item.groupTitle !== lastGroup) {
+          lastGroup = item.groupTitle;
+          lines.push(`  ${item.groupTitle}`);
+        }
+        const active = i === cursor;
+        const isChecked = checked.has(item.model.id);
         const pointer = active ? c.cyan("❯") : " ";
-        const num = c.dim(`${idx + 1}.`);
-        const title = active ? c.bold(c.cyan(item.title)) : c.bold(item.title);
-        const badge = item.badge ? ` ${item.badge}` : "";
-        const meta = item.meta ? `  ${c.dim(item.meta)}` : "";
-        lines.push(`${pointer} ${num} ${title}${badge}${meta}`);
-        for (const detail of item.details) {
-          lines.push(`     ${active ? detail : c.dim(detail)}`);
+        const box = isChecked ? c.green("[✓]") : c.gray("[ ]");
+        const title = active ? c.bold(c.cyan(item.model.shortLabel)) : item.model.shortLabel;
+
+        const badges: string[] = [];
+        if (item.recommendedVariant) badges.push(c.green("(recommended)"));
+        if (item.diskState === "installed") {
+          badges.push(isChecked ? c.cyan("[installed]") : c.red("[remove]"));
+        } else if (item.diskState === "partial") {
+          badges.push(isChecked ? c.yellow("[resume]") : c.red("[remove partial]"));
+        } else if (isChecked) {
+          badges.push(c.green("[+ download]"));
         }
-        if (idx < end) {
-          lines.push("");
-        }
+
+        const badgeStr = badges.length > 0 ? ` ${badges.join(" ")}` : "";
+        lines.push(`  ${pointer} ${box} ${title}${badgeStr}  ${c.dim(item.meta)}`);
       }
 
-      if (scrollable) {
-        const below = n - 1 - end;
-        lines.push(
-          below > 0 ? `  ${c.gray(`▼ ${below} more below`)}` : "",
-        );
-      } else {
-        lines.push("");
+      if (hiddenBelow > 0) {
+        lines.push(`  ${c.gray(`▼ ${hiddenBelow} more below`)}`);
       }
 
-      const nav = opts.allowBack
-        ? "↑/↓ scroll · 1-9 jump · Enter select · Esc back · Ctrl+C cancel"
-        : "↑/↓ move · Enter select · Ctrl+C cancel";
-      lines.push(`  ${c.gray(nav)}`);
+      // Focused item details + pending diff summary
+      const focused = items[cursor]!;
+      lines.push("");
+      for (const detail of focused.details) {
+        lines.push(`    ${c.dim(detail)}`);
+      }
+
+      const pending = computeCommit();
+      const diffParts: string[] = [];
+      if (pending.toInstall.length > 0) {
+        const dlGb = pending.toInstall.reduce((s, m) => s + m.diskGb + (m.drafterDiskGb ?? 0), 0);
+        diffParts.push(c.green(`+${pending.toInstall.length} download (~${dlGb.toFixed(1)} GB)`));
+      }
+      if (pending.toRemove.length > 0) {
+        const rmGb = pending.toRemove.reduce((s, m) => s + m.diskGb, 0);
+        diffParts.push(c.red(`-${pending.toRemove.length} remove (~${rmGb.toFixed(1)} GB)`));
+      }
+      const pendingText =
+        diffParts.length > 0
+          ? diffParts.join(c.gray(" · "))
+          : c.dim(`no disk changes (${pending.selected.length} installed)`);
+      lines.push(`  ${c.dim("Changes:")} ${pendingText}`);
+      lines.push(`  ${c.gray("↑/↓ move · Space toggle · Enter commit · Ctrl+C cancel")}`);
     }
 
     const clipped = lines.map((l) => clipAnsi(l, maxCols));
@@ -216,45 +264,42 @@ async function promptSelect<T>(opts: {
     const onData = (buf: Buffer) => {
       const key = buf.toString("utf8");
 
-      // Ctrl+C
-      if (key === "\x03") {
+      // Ctrl+C or Esc -> cancel
+      if (key === "\x03" || key === "\x1b") {
         cleanup();
         stdout.write("\n");
-        resolve({ action: "cancel" });
+        resolve(null);
         return;
       }
 
-      // Enter
-      if (key === "\r" || key === "\n") {
-        const chosen = opts.items[cursor]!;
-        render(chosen);
-        cleanup();
-        resolve({ action: "select", value: chosen.value });
-        return;
-      }
-
-      // Esc or Backspace -> go back if allowed
-      if ((key === "\x1b" || key === "\x7f" || key === "\b") && opts.allowBack) {
-        // Clear current prompt block before returning to previous step.
-        if (renderedLines > 0) {
-          stdout.write(`\x1b[${renderedLines}A\r\x1b[J`);
-          renderedLines = 0;
-        }
-        cleanup();
-        resolve({ action: "back" });
-        return;
-      }
-
-      // Up arrow (CSI or SS3) or 'k'
-      if (key === "\x1b[A" || key === "\x1bOA" || key === "k" || key === "K") {
-        cursor = (cursor - 1 + opts.items.length) % opts.items.length;
+      // Space -> toggle focused checkbox
+      if (key === " ") {
+        const id = items[cursor]!.model.id;
+        if (checked.has(id)) checked.delete(id);
+        else checked.add(id);
         render();
         return;
       }
 
-      // Down arrow (CSI or SS3) or 'j'
+      // Enter -> commit
+      if (key === "\r" || key === "\n") {
+        const commit = computeCommit();
+        render(commit);
+        cleanup();
+        resolve(commit);
+        return;
+      }
+
+      // Up arrow or 'k'
+      if (key === "\x1b[A" || key === "\x1bOA" || key === "k" || key === "K") {
+        cursor = (cursor - 1 + items.length) % items.length;
+        render();
+        return;
+      }
+
+      // Down arrow or 'j'
       if (key === "\x1b[B" || key === "\x1bOB" || key === "j" || key === "J") {
-        cursor = (cursor + 1) % opts.items.length;
+        cursor = (cursor + 1) % items.length;
         render();
         return;
       }
@@ -268,138 +313,11 @@ async function promptSelect<T>(opts: {
 
       // PageDown / End
       if (key === "\x1b[6~" || key === "\x1b[F") {
-        cursor = opts.items.length - 1;
+        cursor = items.length - 1;
         render();
-        return;
-      }
-
-      // Number quick-jump 1..9
-      if (key.length === 1 && key >= "1" && key <= "9") {
-        const n = Number(key) - 1;
-        if (n >= 0 && n < opts.items.length) {
-          cursor = n;
-          render();
-        }
       }
     };
 
     stdin.on("data", onData);
   });
-}
-
-/**
- * Interactive two-step first-start setup:
- * 1) Choose model family (recommended first, valuing speed + reasoning)
- * 2) Choose variant that fits this machine (recommended first, with LookAtMyQuant speed & reasoning notes)
- */
-export async function runInteractiveSetup(opts: {
-  hardware: HardwareProfile;
-  paths: PingPaths;
-  enginePref?: EnginePreference;
-  fixedModel?: ModelFamilyId;
-  stdin?: NodeJS.ReadStream;
-  stdout?: NodeJS.WriteStream;
-}): Promise<PickerChoice | null> {
-  const { hardware, paths, enginePref = "auto" } = opts;
-  const stdout = opts.stdout ?? process.stdout;
-  const useColor = process.env.NO_COLOR === undefined && Boolean(stdout.isTTY);
-  const c = colors(useColor);
-  const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
-  const engineLabel = engine === "lamq" ? `LookAtMyQuant (${device})` : `llama.cpp (${device})`;
-
-  const hwBanner = `${c.bold("ping")} ${c.dim("setup")}  ${c.gray("·")}  ${hardware.gpu.name} · ${hardware.totalRamGb} GB RAM · ${hardware.freeDiskGb} GB free · ${c.cyan(engineLabel)}`;
-  const maxCols = Math.max(36, (stdout.columns || 80) - 1);
-  stdout.write(`${clipAnsi(hwBanner, maxCols)}\n\n`);
-
-  let selectedFamily: ModelFamilyId | null = opts.fixedModel ?? null;
-
-  while (true) {
-    // Step 1: Model family picker (unless pre-selected via --model)
-    if (!selectedFamily) {
-      const families = listFittingFamilies(hardware, enginePref);
-      const familyItems: SelectItem<ModelFamilyId>[] = families.map((f) => {
-        const recDisk = f.recommendedVariant.diskGb + (f.recommendedVariant.drafterDiskGb ?? 0);
-        return {
-          value: f.family.id,
-          title: f.family.name,
-          badge: f.recommended ? c.green("(recommended)") : undefined,
-          meta: `${f.family.params} · best fit: ${f.recommendedVariant.shortLabel} (~${f.recommendedVariant.peakRamGb} GB RAM, ${recDisk.toFixed(1)} GB disk)`,
-          details: [
-            ...(f.recommended && f.recommendationReason ? [`Why: ${f.recommendationReason}`] : []),
-            f.family.tagline,
-            `Speed: ${f.family.speedNote}`,
-            `Reasoning: ${f.family.reasoningNote}`,
-          ],
-        };
-      });
-
-      const res = await promptSelect({
-        headerLines: [],
-        question: "Choose a local model:",
-        items: familyItems,
-        allowBack: false,
-        reservedRows: 3,
-        stdin: opts.stdin,
-        stdout,
-      });
-
-      if (res.action === "cancel") return null;
-      if (res.action === "select") {
-        selectedFamily = res.value;
-      }
-    }
-
-    // Step 2: Variant picker for the selected model (only variants that fit the machine)
-    const variants = listFittingVariants(hardware, selectedFamily!, enginePref);
-    const variantItems: SelectItem<ModelSpec>[] = variants.map((v) => {
-      const m = v.model;
-      const cached = isModelCached(modelDirForSpec(paths, m));
-      const badges: string[] = [];
-      if (v.recommended) badges.push(c.green("(recommended)"));
-      if (cached) badges.push(c.yellow("[cached]"));
-      const drafterSuffix = m.drafterDiskGb ? ` + ${Math.round(m.drafterDiskGb * 1000)} MB drafter` : "";
-      const meta = `~${m.peakRamGb} GB RAM · ${m.diskGb.toFixed(1)} GB disk${drafterSuffix}`;
-      return {
-        value: m,
-        title: m.shortLabel,
-        badge: badges.length > 0 ? badges.join(" ") : undefined,
-        meta,
-        details: [
-          m.summary,
-          `Speed: ${m.speedNote}  ·  Reasoning: ${m.reasoningNote}`,
-        ],
-      };
-    });
-
-    const modelTitle = selectedFamily === "inkling-2-mini" ? "an Inkling-2-Mini" : "a Qwen4-35B-A3B";
-    const budgetLabel =
-      engine === "lamq" && device === "cuda"
-        ? `${hardware.gpu.vramGb} GB VRAM`
-        : `${hardware.totalRamGb} GB system`;
-
-    const step2 = await promptSelect({
-      headerLines: [],
-      question: `Choose ${modelTitle} variant (${variants.length} fit your ${budgetLabel}):`,
-      items: variantItems,
-      allowBack: !opts.fixedModel,
-      reservedRows: opts.fixedModel ? 3 : 4,
-      stdin: opts.stdin,
-      stdout,
-    });
-
-    if (step2.action === "cancel") return null;
-    if (step2.action === "back") {
-      // Erase Step 1's summary line before re-rendering Step 1.
-      stdout.write("\x1b[1A\r\x1b[2K");
-      selectedFamily = null;
-      continue;
-    }
-
-    stdout.write("\n");
-    return {
-      family: selectedFamily!,
-      variant: step2.value.variant,
-      model: step2.value,
-    };
-  }
 }
