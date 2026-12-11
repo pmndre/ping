@@ -124,7 +124,7 @@ test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM and omits MLX-only flash spl
   assert.equal(gpu24.variant, "12.8gb");
 });
 
-test("buildLamqLaunchSpec configures --drafter and --global-kv fp8 for Inkling vs q8_0 for Qwen4", () => {
+test("buildLamqLaunchSpec configures single-stream --drafter + fp16 for Inkling vs q8_0 for Qwen4", () => {
   const mac24 = hw({ totalRamGb: 24 });
   const inklingPlan = selectPlan({ hardware: mac24, model: "inkling-2-mini" });
   const inklingLaunch = buildLamqLaunchSpec({
@@ -137,9 +137,9 @@ test("buildLamqLaunchSpec configures --drafter and --global-kv fp8 for Inkling v
   });
   assert.ok(inklingLaunch.args.includes("--drafter"));
   assert.ok(inklingLaunch.args.includes("/tmp/drafter"));
-  const kvIdx = inklingLaunch.args.indexOf("--global-kv");
-  assert.equal(inklingLaunch.args[kvIdx + 1], "fp8");
-  assert.equal(inklingLaunch.args.includes("--prompt-cache"), false);
+  assert.equal(inklingLaunch.args[inklingLaunch.args.indexOf("--max-batch") + 1], "1");
+  assert.equal(inklingLaunch.args[inklingLaunch.args.indexOf("--prompt-cache") + 1], "1");
+  assert.equal(inklingLaunch.args.includes("--global-kv"), false);
 
   const qwenPlan = selectPlan({ hardware: mac24, model: "qwen4-35b-a3b" });
   const qwenLaunch = buildLamqLaunchSpec({

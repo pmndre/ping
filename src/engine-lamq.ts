@@ -290,16 +290,23 @@ export function buildLamqLaunchSpec(opts: {
 
   if (isInkling) {
     // Inkling-2-Mini recommended sampling (temp 1.0, top-p 1.0, top-k 0).
-    args.push("--temp", "1.0", "--top-p", "1.0", "--top-k", "0");
+    // Use single-stream (--max-batch 1 --prompt-cache 1) + native fp16 global KV:
+    // avoids PagedInklingPool's multi-GB sliding-block/conv prefix bloat on long contexts
+    // and keeps the full fused Metal DSpark fastpath (~108 tok/s short, ~19 tok/s @ 30k on M4 Pro).
+    args.push(
+      "--temp",
+      "1.0",
+      "--top-p",
+      "1.0",
+      "--top-k",
+      "0",
+      "--max-batch",
+      "1",
+      "--prompt-cache",
+      "1",
+    );
     if (drafterDir) {
       args.push("--drafter", drafterDir);
-    }
-    if (plan.device === "mlx") {
-      // fp8 cuts KV memory in half while preserving continuous batching + zero-copy prefix cache.
-      args.push("--global-kv", "fp8");
-    }
-    if (plan.model.isSplit) {
-      args.push("--prompt-cache", "2");
     }
   } else {
     // Qwen4-35B-A3B recommended sampling + prompt cache + native 3-bit MTP drafter.
