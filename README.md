@@ -39,9 +39,27 @@ pingd start [--wait] | status | stop    # Manage background daemon
 pingd models | doctor | logs            # List variants, inspect hardware, or view logs
 pingd pull -m <model> --variant <name>  # Download a variant non-interactively
 pingd rm [-m <model> --variant <name>]  # Remove a variant (--cache or --all to wipe)
-```
 
-**Flags:** `-p/--port <n>` (`7464`) · `--host <addr>` (`127.0.0.1`) · `--idle-timeout <min>` (`15`, `0` disables) · `-m/--model <auto|inkling|qwen4>` · `--variant <name>` · `--engine <auto|lamq|llama>` · `--tier <auto|tiny|small|medium|large>` (`--tiny`) · `--router-mode <stock|balanced|fast>` · `--context <tokens>` · `--home <dir>` · `--wait` · `--offline` · `--json` · `-q/--quiet` · `-n/--lines <n>` (`60`) · `--cache` · `--all` · `-h/--help` · `-v/--version`
+-p, --port <n>                          # Port to listen on (default: 7464)
+--host <addr>                           # Bind address (default: 127.0.0.1)
+--idle-timeout <minutes>                # Unload active model after N idle minutes (default: 15, 0 keeps loaded)
+-m, --model <id>                        # Model for pull/rm: auto, inkling-2-mini (inkling), qwen4-35b-a3b (qwen4)
+--variant <name>                        # Specific variant for pull/rm (e.g. 11.8gb, 8.9gb, 5.4gb)
+--engine <kind>                         # Runtime backend: auto, lamq, or llama (default: auto)
+--tier <size>                           # Size tier for pull: auto, tiny, small, medium, large (--tiny shorthand)
+--router-mode <mode>                    # LAMQ split-model routing: stock, balanced, or fast
+--context <tokens>                      # Context window size override
+--home <dir>                            # Data directory (default: ~/.ping or %LOCALAPPDATA%\ping)
+--wait                                  # Wait until ready (for start)
+--offline                               # Refuse network downloads
+--json                                  # Emit JSON or NDJSON output
+-q, --quiet                             # Suppress interactive progress output
+-n, --lines <n>                         # Number of log lines for logs (default: 60)
+--cache                                 # Remove only temp archives and .part files (for rm)
+--all                                   # Remove runtime, cache, and all models (for rm)
+-h, --help                              # Show help
+-v, --version                           # Show version
+```
 
 ## Embedding
 
