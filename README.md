@@ -25,7 +25,16 @@ On first start, `ping` inspects your machine and walks you through picking a mod
 - **Inkling-2-Mini (recommended):** 26.4B MoE (5.4B active), paired with a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA for fast decode and prefill.
 - **Qwen4-35B-A3B:** 35B MoE (3B active), heavier on disk and prefill, strong on broad knowledge and agentic tool use.
 
-It's saved to `~/.ping/config.json`. Run `pingd setup` any time to switch models or variants, or pass `--yes` to skip the prompt.
+It's saved to `~/.ping/config.json`. Run `pingd setup` any time to change the saved default, or skip the picker straight from the command line:
+
+```bash
+pingd -y                              # Use the auto-recommended model and variant
+pingd -m qwen4                        # Use Qwen4 with the recommended variant for this machine
+pingd -m inkling --variant 5.4gb      # Load a specific model and variant directly
+pingd -m qwen4 --variant 11.8gb       # Works with start, pull, and doctor too
+```
+
+Run `pingd models` to see the exact variant names that fit your hardware. Explicit `--model`, `--variant`, or `--tier` flags override `~/.ping/config.json` for that run and don't overwrite it.
 
 That gives you an OpenAI API at `http://127.0.0.1:7464/v1` and a live status page at `http://127.0.0.1:7464/`. Need a Pine `models.json` snippet? Run `pingd pine-config` or copy it straight from the status page.
 
@@ -41,18 +50,22 @@ Downloads resume if interrupted and verify SHA-256 hashes. Everything stays insi
 ## Commands
 
 ```bash
-pingd                 # Run in the foreground (interactive picker on first start)
-pingd setup           # Pick a model and variant interactively
-pingd start --wait    # Run in the background and wait until ready
-pingd models          # List models and variants that fit this machine
-pingd status          # Show live status
-pingd stop            # Stop the background daemon
-pingd doctor          # Show detected hardware and chosen model/variant
-pingd pine-config     # Print Pine models.json config
-pingd rm --all        # Delete all downloaded files
+pingd                                   # Run in the foreground (picker on first start)
+pingd -m <model> --variant <name>       # Run a specific variant without the picker
+pingd setup                             # Pick a model and variant and save as default
+pingd start --wait                      # Run in the background and wait until ready
+pingd models                            # List models and variants that fit this machine
+pingd pull -m <model> --variant <name>  # Download runtime and weights without starting
+pingd status                            # Show live status and recent connections
+pingd stop                              # Stop the background daemon
+pingd doctor                            # Show detected hardware and chosen model/variant
+pingd pine-config                       # Print Pine models.json config
+pingd rm --all                          # Delete all downloaded files
 ```
 
-Common flags: `--model inkling-2-mini|qwen4-35b-a3b`, `--variant <name>`, `--engine auto|lamq|llama`, `--yes`, `--idle-timeout <minutes>`, `--port <n>`.
+Model shorthands: `inkling` (`inkling-2-mini`) and `qwen4` (`qwen4-35b-a3b`).
+
+Other flags: `--tier tiny|small|medium|large`, `--engine auto|lamq|llama`, `--yes`, `--idle-timeout <minutes>`, `--context <tokens>`, `--port <n>`, `--offline`.
 
 ## License
 

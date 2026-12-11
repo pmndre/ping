@@ -179,7 +179,14 @@ Options:
   --all                   Remove runtime + cache + models (for 'rm')
   --cache                 Remove only temp archives and partial .part files (for 'rm')
   -h, --help              Show help
-  -v, --version           Show version`);
+  -v, --version           Show version
+
+Examples:
+  pingd -y                                   Run the recommended model/variant without the picker
+  pingd -m inkling --variant 5.4gb           Load a specific Inkling variant directly
+  pingd -m qwen4 --variant 11.8gb            Load a specific Qwen4 variant directly
+  pingd start -m qwen4 --variant 11.8gb      Start a specific variant in the background
+  pingd pull -m inkling --variant 8.9gb      Download a variant without starting the server`);
 }
 
 function parseCommonOptions(rawArgs: string[]) {
@@ -720,7 +727,12 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
     }
     console.log("");
   }
-  console.log("Run `pingd setup` to pick interactively, or `pingd --model <id> --variant <name>`.");
+  const exampleFamily = families[0];
+  const exampleCmd = exampleFamily
+    ? `pingd -m ${exampleFamily.family.id === "inkling-2-mini" ? "inkling" : "qwen4"} --variant ${exampleFamily.recommendedVariant.variant}`
+    : "pingd -m <model> --variant <name>";
+  console.log(`Run \`pingd setup\` to save a default, or load a variant directly without the picker:`);
+  console.log(`  ${exampleCmd}   (overrides ~/.ping/config.json for that run)`);
 }
 
 async function cmdPineConfig(opts: ServeOptions): Promise<void> {
