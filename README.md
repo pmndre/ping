@@ -7,6 +7,10 @@
 
 Run a local AI scheduler with one command. Built for [Pine](https://github.com/pmndre/pine) so local models work right away without a cloud key, and compatible with any OpenAI client.
 
+<p align="center">
+  <img src="docs/images/terminal.png" alt="pingd on-demand scheduler running in macOS terminal" width="780">
+</p>
+
 ## Quick start
 
 Install globally (the binary is called `pingd` so it won't shadow your system `ping`), pick the models you want, and start the scheduler:
