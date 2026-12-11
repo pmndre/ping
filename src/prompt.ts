@@ -50,14 +50,16 @@ function modelDirForSpec(paths: PingPaths, model: ModelSpec): string {
 }
 
 /**
- * Interactive single-select list rendered with flicker-free ANSI redraws.
- * Supports Up/Down, j/k, 1-9, Enter, Esc/Backspace (back), and Ctrl+C (cancel).
+ * Interactive single-select list rendered with flicker-free ANSI redraws and
+ * automatic viewport scrolling when the list is taller than the terminal.
+ * Supports Up/Down, j/k, PageUp/PageDown, 1-9, Enter, Esc/Backspace (back), and Ctrl+C (cancel).
  */
 async function promptSelect<T>(opts: {
   headerLines: string[];
   question: string;
   items: SelectItem<T>[];
   allowBack?: boolean;
+  reservedRows?: number;
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
 }): Promise<{ action: "select"; value: T } | { action: "back" } | { action: "cancel" }> {
@@ -67,10 +69,31 @@ async function promptSelect<T>(opts: {
   const c = colors(useColor);
 
   let cursor = 0;
+  let scrollOffset = 0;
   let renderedLines = 0;
+
+  const itemHeight = (idx: number) => 1 + opts.items[idx]!.details.length;
+  const sliceHeight = (start: number, end: number) => {
+    let total = 0;
+    for (let i = start; i <= end; i++) {
+      total += itemHeight(i);
+      if (i > start) total += 1; // blank separator between items
+    }
+    return total;
+  };
+
+  const fitEnd = (start: number, budget: number): number => {
+    let end = start;
+    while (end + 1 < opts.items.length && sliceHeight(start, end + 1) <= budget) {
+      end += 1;
+    }
+    return end;
+  };
 
   const render = (finalSelection?: SelectItem<T>) => {
     const maxCols = Math.max(36, (stdout.columns || 80) - 1);
+    const termRows = Math.max(12, stdout.rows || 24);
+    const maxBlockRows = Math.max(8, termRows - (opts.reservedRows ?? 3) - 1);
     const lines: string[] = [];
 
     for (const h of opts.headerLines) {
@@ -80,10 +103,47 @@ async function promptSelect<T>(opts: {
     if (finalSelection) {
       lines.push(`${c.green("✓")} ${c.bold(opts.question)}  ${c.cyan(finalSelection.title)}`);
     } else {
-      lines.push(`${c.cyan("?")} ${c.bold(opts.question)}`);
-      lines.push("");
+      const n = opts.items.length;
+      const fullHeight = opts.headerLines.length + 4 + sliceHeight(0, n - 1);
+      const scrollable = fullHeight > maxBlockRows;
 
-      opts.items.forEach((item, idx) => {
+      let start = 0;
+      let end = n - 1;
+
+      if (scrollable) {
+        // Reserve: headerLines + question(1) + top indicator(1) + bottom indicator(1) + blank(1) + nav(1)
+        const availItemRows = Math.max(itemHeight(cursor), maxBlockRows - opts.headerLines.length - 5);
+
+        if (cursor < scrollOffset) {
+          scrollOffset = cursor;
+        }
+        end = fitEnd(scrollOffset, availItemRows);
+        while (cursor > end && scrollOffset < cursor) {
+          scrollOffset += 1;
+          end = fitEnd(scrollOffset, availItemRows);
+        }
+        // Pull scrollOffset up when near the end so the viewport stays filled.
+        while (end === n - 1 && scrollOffset > 0 && sliceHeight(scrollOffset - 1, end) <= availItemRows) {
+          scrollOffset -= 1;
+        }
+        start = scrollOffset;
+      } else {
+        scrollOffset = 0;
+      }
+
+      const posTag = scrollable ? ` ${c.dim(`[${cursor + 1}/${n}]`)}` : "";
+      lines.push(`${c.cyan("?")} ${c.bold(opts.question)}${posTag}`);
+
+      if (scrollable) {
+        lines.push(
+          start > 0 ? `  ${c.gray(`▲ ${start} more above`)}` : "",
+        );
+      } else {
+        lines.push("");
+      }
+
+      for (let idx = start; idx <= end; idx++) {
+        const item = opts.items[idx]!;
         const active = idx === cursor;
         const pointer = active ? c.cyan("❯") : " ";
         const num = c.dim(`${idx + 1}.`);
@@ -94,14 +154,22 @@ async function promptSelect<T>(opts: {
         for (const detail of item.details) {
           lines.push(`     ${active ? detail : c.dim(detail)}`);
         }
-        if (idx < opts.items.length - 1) {
+        if (idx < end) {
           lines.push("");
         }
-      });
+      }
 
-      lines.push("");
+      if (scrollable) {
+        const below = n - 1 - end;
+        lines.push(
+          below > 0 ? `  ${c.gray(`▼ ${below} more below`)}` : "",
+        );
+      } else {
+        lines.push("");
+      }
+
       const nav = opts.allowBack
-        ? "↑/↓ move · Enter select · Esc back · Ctrl+C cancel"
+        ? "↑/↓ scroll · 1-9 jump · Enter select · Esc back · Ctrl+C cancel"
         : "↑/↓ move · Enter select · Ctrl+C cancel";
       lines.push(`  ${c.gray(nav)}`);
     }
@@ -128,8 +196,16 @@ async function promptSelect<T>(opts: {
     stdout.write("\x1b[?25l");
     render();
 
+    const onResize = () => render();
+    if (typeof stdout.on === "function") {
+      stdout.on("resize", onResize);
+    }
+
     const cleanup = () => {
       stdin.off("data", onData);
+      if (typeof stdout.off === "function") {
+        stdout.off("resize", onResize);
+      }
       if (stdin.isTTY && typeof stdin.setRawMode === "function") {
         stdin.setRawMode(wasRaw);
       }
@@ -169,16 +245,30 @@ async function promptSelect<T>(opts: {
         return;
       }
 
-      // Up arrow or 'k'
-      if (key === "\x1b[A" || key === "k" || key === "K") {
+      // Up arrow (CSI or SS3) or 'k'
+      if (key === "\x1b[A" || key === "\x1bOA" || key === "k" || key === "K") {
         cursor = (cursor - 1 + opts.items.length) % opts.items.length;
         render();
         return;
       }
 
-      // Down arrow or 'j'
-      if (key === "\x1b[B" || key === "j" || key === "J") {
+      // Down arrow (CSI or SS3) or 'j'
+      if (key === "\x1b[B" || key === "\x1bOB" || key === "j" || key === "J") {
         cursor = (cursor + 1) % opts.items.length;
+        render();
+        return;
+      }
+
+      // PageUp / Home
+      if (key === "\x1b[5~" || key === "\x1b[H") {
+        cursor = 0;
+        render();
+        return;
+      }
+
+      // PageDown / End
+      if (key === "\x1b[6~" || key === "\x1b[F") {
+        cursor = opts.items.length - 1;
         render();
         return;
       }
@@ -247,6 +337,7 @@ export async function runInteractiveSetup(opts: {
         question: "Choose a local model:",
         items: familyItems,
         allowBack: false,
+        reservedRows: 3,
         stdin: opts.stdin,
         stdout,
       });
@@ -290,6 +381,7 @@ export async function runInteractiveSetup(opts: {
       question: `Choose ${modelTitle} variant (${variants.length} fit your ${budgetLabel}):`,
       items: variantItems,
       allowBack: !opts.fixedModel,
+      reservedRows: opts.fixedModel ? 3 : 4,
       stdin: opts.stdin,
       stdout,
     });

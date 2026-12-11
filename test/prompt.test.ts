@@ -8,7 +8,7 @@ import { resolvePingPaths } from "../src/paths.js";
 import { runInteractiveSetup } from "../src/prompt.js";
 import type { HardwareProfile } from "../src/types.js";
 
-function createFakeTty() {
+function createFakeTty(cols = 100, rows = 40) {
   const stdin = new EventEmitter() as EventEmitter & {
     isTTY: boolean;
     isRaw: boolean;
@@ -24,12 +24,15 @@ function createFakeTty() {
   stdin.resume = () => {};
   stdin.pause = () => {};
 
+  const frames: string[] = [];
   let output = "";
   const stdout = {
     isTTY: true,
-    columns: 100,
+    columns: cols,
+    rows,
     write: (chunk: string) => {
       output += chunk;
+      frames.push(chunk);
       return true;
     },
   } as unknown as NodeJS.WriteStream;
@@ -39,6 +42,7 @@ function createFakeTty() {
     stdout,
     send: (key: string) => stdin.emit("data", Buffer.from(key, "utf8")),
     getOutput: () => output,
+    getFrames: () => frames,
   };
 }
 
@@ -127,4 +131,47 @@ test("runInteractiveSetup returns null on Ctrl+C", async (t) => {
 
   const choice = await promise;
   assert.equal(choice, null);
+});
+
+test("runInteractiveSetup scrolls viewport cleanly on short terminals (18 rows)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-prompt-scroll-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const paths = resolvePingPaths(tmpDir);
+  const tty = createFakeTty(90, 18);
+
+  const promise = runInteractiveSetup({
+    hardware: mac24,
+    paths,
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+  });
+
+  // Step 1 -> select Inkling-2-Mini (7 variants won't fit in 18 rows)
+  tty.send("\r");
+  await new Promise((r) => setImmediate(r));
+
+  const firstStep2Frame = tty.getFrames()[tty.getFrames().length - 1]!;
+  assert.match(firstStep2Frame, /▼ \d+ more below/);
+  assert.doesNotMatch(firstStep2Frame, /▲ \d+ more above/);
+
+  // Every rendered frame must fit strictly inside 18 rows so ANSI cursor-up never drifts.
+  for (const frame of tty.getFrames()) {
+    const lineCount = (frame.match(/\n/g) ?? []).length;
+    assert.ok(lineCount < 18, `Frame had ${lineCount} newlines in an 18-row terminal`);
+  }
+
+  // Scroll down 5 times to reach item #6 (3.9gb) and verify top scroll indicator appears.
+  for (let i = 0; i < 5; i++) {
+    tty.send("\x1b[B");
+  }
+  const scrolledFrame = tty.getFrames()[tty.getFrames().length - 1]!;
+  assert.match(scrolledFrame, /▲ \d+ more above/);
+  assert.match(scrolledFrame, /\[6\/7\]/);
+  assert.match(scrolledFrame, /3\.9 GB/);
+
+  tty.send("\r");
+  const choice = await promise;
+  assert.ok(choice);
+  assert.equal(choice.family, "inkling-2-mini");
+  assert.equal(choice.variant, "3.9gb");
 });
