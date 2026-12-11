@@ -6,12 +6,10 @@
 <rect x="920" y="0" width="240" height="240" fill="white"/>
 <rect x="920" y="280" width="240" height="240" fill="white"/>
 <rect x="920" y="560" width="240" height="240" fill="white"/>
-<rect x="1280" y="0" width="240" height="240" fill="white"/>
 <rect x="1280" y="280" width="240" height="240" fill="white"/>
 <rect x="1280" y="560" width="240" height="240" fill="white"/>
 <rect x="1840" y="560" width="240" height="240" fill="white"/>
 <path fill-rule="evenodd" clip-rule="evenodd" d="M1840 0H1560V240H1840V520H2080V0H1840Z" fill="white"/>
-<rect x="2200" y="0" width="240" height="240" fill="white"/>
 <rect x="2480" y="0" width="240" height="240" fill="white"/>
 <rect x="2760" y="0" width="240" height="240" fill="white"/>
 <rect x="2200" y="280" width="240" height="240" fill="white"/>
