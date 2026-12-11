@@ -213,3 +213,110 @@ test("PingServer serves Pine-compatible /v1/models, /props, /ping/status, SSE /p
   assert.match(streamText, /"content":"pong"/);
   assert.match(streamText, /\[DONE\]/);
 });
+
+test("PingServer queues overlapping single-stream LAMQ POSTs and retries transient 503 model-is-busy", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-queue-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const script = path.join(tmpDir, "mock-strict-lamq.mjs");
+  fs.writeFileSync(
+    script,
+    `import http from "node:http";
+const port = Number(process.argv[2]);
+let inFlight = false;
+let transientBusyRemaining = 2;
+const srv = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok" }));
+    return;
+  }
+  if (req.url === "/v1/chat/completions" && req.method === "POST") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (inFlight || transientBusyRemaining > 0) {
+        if (transientBusyRemaining > 0) transientBusyRemaining--;
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "model is busy", type: "server_overloaded", code: 503 }));
+        return;
+      }
+      inFlight = true;
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      setTimeout(() => {
+        inFlight = false;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          id: "chatcmpl-q",
+          choices: [{ index: 0, message: { role: "assistant", content: "echo:" + body.messages[0].content } }],
+        }));
+      }, 60);
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, "127.0.0.1");
+`,
+  );
+
+  const mockHw: HardwareProfile = {
+    platform: "darwin",
+    arch: "arm64",
+    cpuModel: "Apple M4 Pro",
+    cpuCores: 14,
+    totalRamGb: 24,
+    freeRamGb: 12,
+    freeDiskGb: 100,
+    gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
+  };
+  const model = findModel("lamq", "medium", "qwen4-35b-a3b");
+  const mockPlan: ExecutionPlan = {
+    family: "qwen4-35b-a3b",
+    engine: "lamq",
+    tier: "medium",
+    variant: model.variant,
+    model,
+    context: 65536,
+    device: "mlx",
+    reason: "test",
+    allowFallback: false,
+  };
+
+  const server = new PingServer(
+    { port: 0, host: "127.0.0.1", modelId: "qwen4-35b-a3b" },
+    {
+      prepareBackend: async () => ({
+        plan: mockPlan,
+        hardware: mockHw,
+        buildLaunchSpec: (internalPort) => ({
+          engine: "lamq",
+          command: process.execPath,
+          args: [script, String(internalPort)],
+          internalPort,
+          healthPath: "/health",
+          hasNativeProps: false,
+        }),
+      }),
+    },
+  );
+  t.after(() => server.stop());
+
+  const { url, ready } = await server.start();
+  await ready;
+
+  const send = (content: string) =>
+    fetch(`${url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "qwen4-35b-a3b", messages: [{ role: "user", content }] }),
+    }).then(async (r) => ({ status: r.status, body: (await r.json()) as any }));
+
+  // Fire two overlapping requests simultaneously; first also hits 2 transient 503s.
+  const [r1, r2] = await Promise.all([send("first"), send("second")]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(r1.body.choices[0].message.content, "echo:first");
+  assert.equal(r2.body.choices[0].message.content, "echo:second");
+});

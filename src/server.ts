@@ -75,6 +75,8 @@ export class PingServer {
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly abortController = new AbortController();
   private initPromise: Promise<void> | null = null;
+  private inferenceBusy = false;
+  private readonly inferenceQueue: Array<{ grant: () => void; cancel: () => void }> = [];
 
   constructor(opts: ServeOptions = {}, hooks: PingServerHooks = {}) {
     this.opts = opts;
@@ -525,6 +527,68 @@ export class PingServer {
     writeJson(res, 404, { error: { message: `Not found: ${method} ${pathname}`, type: "not_found" } });
   }
 
+  private acquireInferenceSlot(res: http.ServerResponse): Promise<boolean> {
+    if (!this.inferenceBusy) {
+      this.inferenceBusy = true;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const onClose = () => {
+        if (settled) return;
+        settled = true;
+        const idx = this.inferenceQueue.indexOf(entry);
+        if (idx >= 0) this.inferenceQueue.splice(idx, 1);
+        resolve(false);
+      };
+      const entry = {
+        grant: () => {
+          if (settled) return;
+          settled = true;
+          res.off("close", onClose);
+          resolve(true);
+        },
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          res.off("close", onClose);
+          resolve(false);
+        },
+      };
+      res.on("close", onClose);
+      this.inferenceQueue.push(entry);
+    });
+  }
+
+  private releaseInferenceSlot(): void {
+    const next = this.inferenceQueue.shift();
+    if (next) {
+      next.grant();
+    } else {
+      this.inferenceBusy = false;
+    }
+  }
+
+  private readBody(req: http.IncomingMessage, maxBytes = 64 * 1024 * 1024): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const onData = (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.off("data", onData);
+          reject(new Error(`Request body exceeds ${maxBytes} bytes`));
+          return;
+        }
+        chunks.push(chunk);
+      };
+      req.on("data", onData);
+      req.once("end", () => resolve(Buffer.concat(chunks)));
+      req.once("error", reject);
+      req.once("aborted", () => reject(new Error("Client aborted request")));
+    });
+  }
+
   private async proxyToBackend(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -553,6 +617,14 @@ export class PingServer {
           type: "backend_unavailable",
         },
       });
+      return;
+    }
+
+    // Single-stream LAMQ rejects overlapping requests with 503 ("model is busy"),
+    // including briefly after a cancelled prefill is still unwinding on GPU.
+    // Serialize POST /v1/* requests in FIFO order and retry transient 503 busy responses.
+    if (spec.engine === "lamq" && req.method === "POST") {
+      await this.proxyQueuedLamqPost(req, res, spec, targetPath);
       return;
     }
 
@@ -615,9 +687,189 @@ export class PingServer {
     req.pipe(upstreamReq);
   }
 
+  private async proxyQueuedLamqPost(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    spec: BackendLaunchSpec,
+    targetPath: string,
+  ): Promise<void> {
+    let body: Buffer;
+    try {
+      body = await this.readBody(req);
+    } catch {
+      if (!res.writableEnded && !res.headersSent) {
+        writeJson(res, 400, { error: { message: "Failed to read request body", type: "invalid_request" } });
+      }
+      return;
+    }
+
+    if (res.writableEnded || res.destroyed) return;
+
+    const granted = await this.acquireInferenceSlot(res);
+    if (!granted) return;
+
+    this.supervisor?.beginRequest();
+    let released = false;
+    const releaseAll = () => {
+      if (released) return;
+      released = true;
+      this.supervisor?.endRequest();
+      this.releaseInferenceSlot();
+    };
+
+    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    delete headers.host;
+    delete headers.connection;
+    delete headers["transfer-encoding"];
+    headers["content-length"] = String(body.length);
+
+    let attempt = 0;
+    let clientClosed = false;
+    let activeUpstream: http.ClientRequest | null = null;
+    let retryTimer: NodeJS.Timeout | null = null;
+    let retryWake: (() => void) | null = null;
+
+    const wakeRetry = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (retryWake) {
+        const w = retryWake;
+        retryWake = null;
+        w();
+      }
+    };
+
+    const onClientClose = () => {
+      if (res.writableEnded) return;
+      clientClosed = true;
+      wakeRetry();
+      if (activeUpstream) {
+        activeUpstream.destroy();
+        activeUpstream = null;
+      }
+      releaseAll();
+    };
+    res.on("close", onClientClose);
+    this.abortController.signal.addEventListener("abort", wakeRetry, { once: true });
+
+    const cleanup = () => {
+      res.off("close", onClientClose);
+      this.abortController.signal.removeEventListener("abort", wakeRetry);
+      wakeRetry();
+      releaseAll();
+    };
+
+    try {
+      while (!clientClosed && !this.abortController.signal.aborted) {
+        const result = await new Promise<"done" | "busy">((resolve, reject) => {
+          const upstreamReq = http.request(
+            {
+              hostname: "127.0.0.1",
+              port: spec.internalPort,
+              path: targetPath,
+              method: "POST",
+              headers,
+            },
+            (upstreamRes) => {
+              const statusCode = upstreamRes.statusCode ?? 502;
+              if (statusCode === 503) {
+                const errChunks: Buffer[] = [];
+                upstreamRes.on("data", (c: Buffer) => errChunks.push(c));
+                upstreamRes.on("end", () => {
+                  activeUpstream = null;
+                  const errBody = Buffer.concat(errChunks);
+                  const txt = errBody.toString("utf8");
+                  if (txt.includes("server_overloaded") || txt.includes("model is busy")) {
+                    resolve("busy");
+                    return;
+                  }
+                  if (!clientClosed && !res.headersSent) {
+                    const resHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
+                    resHeaders["access-control-allow-origin"] = "*";
+                    res.writeHead(503, resHeaders);
+                    res.end(errBody);
+                  }
+                  resolve("done");
+                });
+                upstreamRes.on("error", (err) => {
+                  activeUpstream = null;
+                  reject(err);
+                });
+                return;
+              }
+
+              const resHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
+              resHeaders["access-control-allow-origin"] = "*";
+              res.writeHead(statusCode, resHeaders);
+              upstreamRes.pipe(res);
+              upstreamRes.on("end", () => {
+                activeUpstream = null;
+                resolve("done");
+              });
+              upstreamRes.on("error", () => {
+                activeUpstream = null;
+                if (!res.writableEnded) res.end();
+                resolve("done");
+              });
+            },
+          );
+
+          activeUpstream = upstreamReq;
+          upstreamReq.on("error", (err) => {
+            activeUpstream = null;
+            if (clientClosed) {
+              resolve("done");
+              return;
+            }
+            reject(err);
+          });
+
+          upstreamReq.end(body);
+        });
+
+        if (result === "done" || clientClosed) break;
+
+        // Backend is still finishing a previously cancelled prefill; wait briefly and retry.
+        attempt += 1;
+        const delayMs = Math.min(1500, 250 * attempt);
+        if (attempt === 1) {
+          this.hooks.onLog?.("backend busy (previous request still unwinding); waiting to retry...");
+        }
+        await new Promise<void>((resolve) => {
+          retryWake = resolve;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            retryWake = null;
+            resolve();
+          }, delayMs);
+        });
+      }
+    } catch (err) {
+      if (!clientClosed && !res.headersSent) {
+        writeJson(res, 502, {
+          error: {
+            message: `Upstream inference error: ${err instanceof Error ? err.message : String(err)}`,
+            type: "bad_gateway",
+          },
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
   async stop(): Promise<void> {
     this.setPhase("stopping");
     this.abortController.abort(new Error("Daemon stopping"));
+
+    while (this.inferenceQueue.length > 0) {
+      this.inferenceQueue.shift()?.cancel();
+    }
+    this.inferenceBusy = false;
 
     for (const client of this.sseClients) {
       try { client.end(); } catch {}
