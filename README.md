@@ -20,10 +20,10 @@ npm install -g @pmndre/ping
 pingd
 ```
 
-On first start, `ping` inspects your machine and walks you through picking a model and a size variant that fits your RAM or VRAM, with the recommended option first:
+On first start, `ping` checks your RAM or VRAM, GPU, and free disk space, then walks you through picking a model and size variant with the best match for your hardware first:
 
-- **Inkling-2-Mini (recommended):** 26.4B MoE (5.4B active), paired with a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA for fast decode and prefill.
-- **Qwen4-35B-A3B:** 35B MoE (3B active), heavier on disk and prefill, strong on broad knowledge and agentic tool use.
+- **Qwen4-35B-A3B:** 35B MoE (3B active), stronger on reasoning, broad knowledge, and agentic tool use. Recommended automatically when an all-in-RAM build fits comfortably in memory and on disk (for example, 24+ GB Apple Silicon or 16+ GB CUDA).
+- **Inkling-2-Mini:** 26.4B MoE (5.4B active), smaller footprint and fast drafted decode and prefill with a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA. Recommended automatically on tighter RAM or VRAM (where Qwen4 would have to stream from SSD), low free disk space, or modest CPU-only machines.
 
 It's saved to `~/.ping/config.json`. Run `pingd setup` any time to change the saved default, or skip the picker straight from the command line:
 

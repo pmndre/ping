@@ -505,7 +505,10 @@ function effectiveMemoryBudgetGb(hw: HardwareProfile, engine: EngineKind, device
 /** Maximum model peakRamGb that can comfortably run on this machine (leaving OS + KV headroom). */
 export function maxComfortableRamGb(hw: HardwareProfile, engine: EngineKind, device: ExecutionPlan["device"]): number {
   const budget = effectiveMemoryBudgetGb(hw, engine, device);
-  if (engine === "lamq" && device === "cuda") {
+  const usingDiscreteVram =
+    (engine === "lamq" && device === "cuda") ||
+    (engine === "llama" && hw.gpu.vendor === "nvidia" && hw.gpu.vramGb >= 12);
+  if (usingDiscreteVram) {
     // Discrete VRAM doesn't share with OS; leave ~1.2 GB for KV + kernels.
     return Math.max(4, budget - 1.2);
   }
@@ -596,9 +599,91 @@ export function findModel(engine: EngineKind, tier: TierId, family: ModelFamilyI
   return findModelByVariant(family, engine, variantForTier(family, engine, tier));
 }
 
+export interface FamilyRecommendation {
+  family: ModelFamilyId;
+  reason: string;
+}
+
+/**
+ * Make an educated hardware-aware model recommendation based on RAM/VRAM,
+ * engine/accelerator, and free disk space:
+ * - Prefer Qwen4-35B-A3B (stronger reasoning & agentic tool use) whenever an
+ *   all-in-RAM/VRAM build fits comfortably on disk and in memory.
+ * - Prefer Inkling-2-Mini (smaller footprint + 4-bit DSpark drafter on LAMQ)
+ *   on tighter RAM/VRAM where Qwen4 would need SSD splitting or a crushed 1-bit
+ *   GGUF quant, on low free disk space, or on modest CPU-only setups.
+ */
+export function pickRecommendedFamily(
+  hw: HardwareProfile,
+  engine: EngineKind,
+  device: ExecutionPlan["device"],
+): FamilyRecommendation {
+  const maxRam = maxComfortableRamGb(hw, engine, device);
+  const qwen4 = findModelByVariant(
+    "qwen4-35b-a3b",
+    engine,
+    pickRecommendedVariant(hw, "qwen4-35b-a3b", engine, device),
+  );
+  const inkling = findModelByVariant(
+    "inkling-2-mini",
+    engine,
+    pickRecommendedVariant(hw, "inkling-2-mini", engine, device),
+  );
+
+  const qwen4DiskNeed = qwen4.diskGb + 2;
+  const inklingDiskNeed = inkling.diskGb + (inkling.drafterDiskGb ?? 0) + 2;
+  const hasDiskInfo = hw.freeDiskGb > 0;
+  const qwen4FitsDisk = !hasDiskInfo || hw.freeDiskGb >= qwen4DiskNeed;
+  const inklingFitsDisk = !hasDiskInfo || hw.freeDiskGb >= inklingDiskNeed;
+
+  if (!qwen4FitsDisk && inklingFitsDisk) {
+    return {
+      family: "inkling-2-mini",
+      reason: `fits ${hw.freeDiskGb} GB free disk (Qwen4 needs ~${Math.ceil(qwen4.diskGb)} GB)`,
+    };
+  }
+
+  if (engine === "lamq") {
+    const memUnit = device === "cuda" ? `${hw.gpu.vramGb} GB VRAM` : `${hw.totalRamGb} GB unified RAM`;
+    if (!qwen4.isSplit && qwen4.peakRamGb <= maxRam) {
+      return {
+        family: "qwen4-35b-a3b",
+        reason: `full in-RAM Qwen4 (${qwen4.shortLabel}) fits comfortably in ${memUnit}`,
+      };
+    }
+    return {
+      family: "inkling-2-mini",
+      reason: `fits in ${memUnit} with DSpark drafter (Qwen4 would need SSD splitting)`,
+    };
+  }
+
+  const hasGpuAccel = device !== "cpu";
+  if (qwen4.tier !== "tiny" && qwen4.peakRamGb <= maxRam) {
+    if (hasGpuAccel || hw.totalRamGb >= 32) {
+      const memDesc =
+        hw.gpu.vendor === "nvidia" && hw.gpu.vramGb >= 12
+          ? `${hw.gpu.vramGb} GB VRAM`
+          : `${hw.totalRamGb} GB RAM`;
+      return {
+        family: "qwen4-35b-a3b",
+        reason: `stronger reasoning model; ${qwen4.shortLabel} fits comfortably in ${memDesc} (${device})`,
+      };
+    }
+  }
+
+  return {
+    family: "inkling-2-mini",
+    reason:
+      device === "cpu"
+        ? `lighter footprint and higher-precision quant (${inkling.shortLabel}) on CPU-only hardware`
+        : `higher-precision quant (${inkling.shortLabel}) fits comfortably without cramping memory`,
+  };
+}
+
 export interface FittingFamilyOption {
   family: ModelFamilyInfo;
   recommended: boolean;
+  recommendationReason?: string;
   recommendedVariant: ModelSpec;
   fittingCount: number;
 }
@@ -609,26 +694,27 @@ export interface FittingVariantOption {
 }
 
 /**
- * Return all model families ordered with the best speed + reasoning default first.
+ * Return all model families ordered with the hardware-recommended family first.
  */
 export function listFittingFamilies(
   hardware: HardwareProfile,
   enginePref: EnginePreference = "auto",
 ): FittingFamilyOption[] {
   const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
-  // Inkling-2-Mini leads on speed + reasoning balance (3x faster drafted decode, ~7-10x faster prefill, smaller footprint).
-  const recommendedFamily: ModelFamilyId = "inkling-2-mini";
+  const recPick = pickRecommendedFamily(hardware, engine, device);
   const ordered = [
-    getModelFamily(recommendedFamily),
-    ...MODEL_FAMILIES.filter((f) => f.id !== recommendedFamily),
+    getModelFamily(recPick.family),
+    ...MODEL_FAMILIES.filter((f) => f.id !== recPick.family),
   ];
 
   return ordered.map((family) => {
     const variants = listFittingVariants(hardware, family.id, enginePref);
     const rec = variants[0]?.model ?? findModelByVariant(family.id, engine, pickRecommendedVariant(hardware, family.id, engine, device));
+    const isRec = family.id === recPick.family;
     return {
       family,
-      recommended: family.id === recommendedFamily,
+      recommended: isRec,
+      recommendationReason: isRec ? recPick.reason : undefined,
       recommendedVariant: rec,
       fittingCount: variants.length,
     };
@@ -689,10 +775,15 @@ export interface SelectPlanInput {
 export function selectPlan(input: SelectPlanInput): ExecutionPlan {
   const { hardware } = input;
   const enginePref = input.engine ?? "auto";
-  const family: ModelFamilyId = input.model && input.model !== "auto" ? input.model : "inkling-2-mini";
   const tierPref = input.tier ?? "auto";
 
-  const { engine, device, reason, allowFallback } = resolveEngineAndDevice(hardware, enginePref);
+  const { engine, device, reason: engineReason, allowFallback } = resolveEngineAndDevice(hardware, enginePref);
+  const autoRec = pickRecommendedFamily(hardware, engine, device);
+  const family: ModelFamilyId = input.model && input.model !== "auto" ? input.model : autoRec.family;
+  const reason =
+    input.model && input.model !== "auto"
+      ? engineReason
+      : `${engineReason}; recommended ${autoRec.family} (${autoRec.reason})`;
 
   let modelSpec: ModelSpec;
   if (input.variant && input.variant !== "auto") {

@@ -710,7 +710,9 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
 
   console.log(`Available variants for ${hardware.gpu.name} (${hardware.totalRamGb} GB RAM, ${engine}/${device}):\n`);
   for (const f of families) {
-    const recTag = f.recommended ? " (recommended)" : "";
+    const recTag = f.recommended
+      ? ` (recommended${f.recommendationReason ? ` — ${f.recommendationReason}` : ""})`
+      : "";
     console.log(`${f.family.name}${recTag}  [${f.family.id}] — ${f.family.params}`);
     console.log(`  ${f.family.tagline}`);
     const variants = listFittingVariants(hardware, f.family.id, opts.engine ?? "auto");

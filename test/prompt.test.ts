@@ -46,6 +46,17 @@ function createFakeTty(cols = 100, rows = 40) {
   };
 }
 
+const mac16: HardwareProfile = {
+  platform: "darwin",
+  arch: "arm64",
+  cpuModel: "Apple M4",
+  cpuCores: 10,
+  totalRamGb: 16,
+  freeRamGb: 8,
+  freeDiskGb: 100,
+  gpu: { vendor: "apple", name: "Apple M4", vramGb: 12, unifiedMemory: true },
+};
+
 const mac24: HardwareProfile = {
   platform: "darwin",
   arch: "arm64",
@@ -57,34 +68,45 @@ const mac24: HardwareProfile = {
   gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
 };
 
-test("runInteractiveSetup defaults to Inkling-2-Mini 8.9gb on Enter + Enter", async (t) => {
+test("runInteractiveSetup defaults to Qwen4 11.8gb on 24 GB Mac and Inkling 8.9gb on 16 GB Mac", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-prompt-test-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const paths = resolvePingPaths(tmpDir);
-  const tty = createFakeTty();
 
-  const promise = runInteractiveSetup({
+  const tty24 = createFakeTty();
+  const p24 = runInteractiveSetup({
     hardware: mac24,
     paths,
-    stdin: tty.stdin,
-    stdout: tty.stdout,
+    stdin: tty24.stdin,
+    stdout: tty24.stdout,
   });
-
-  // Step 1: Enter selects recommended Inkling-2-Mini
-  tty.send("\r");
+  tty24.send("\r");
   await new Promise((r) => setImmediate(r));
-  // Step 2: Enter selects recommended 8.9gb
-  tty.send("\r");
+  tty24.send("\r");
+  const choice24 = await p24;
+  assert.ok(choice24);
+  assert.equal(choice24.family, "qwen4-35b-a3b");
+  assert.equal(choice24.variant, "11.8gb");
+  assert.match(tty24.getOutput(), /\(recommended\)/);
+  assert.match(tty24.getOutput(), /Qwen4-35B-A3B/);
 
-  const choice = await promise;
-  assert.ok(choice);
-  assert.equal(choice.family, "inkling-2-mini");
-  assert.equal(choice.variant, "8.9gb");
-  assert.match(tty.getOutput(), /\(recommended\)/);
-  assert.match(tty.getOutput(), /Inkling-2-Mini/);
+  const tty16 = createFakeTty();
+  const p16 = runInteractiveSetup({
+    hardware: mac16,
+    paths,
+    stdin: tty16.stdin,
+    stdout: tty16.stdout,
+  });
+  tty16.send("\r");
+  await new Promise((r) => setImmediate(r));
+  tty16.send("\r");
+  const choice16 = await p16;
+  assert.ok(choice16);
+  assert.equal(choice16.family, "inkling-2-mini");
+  assert.equal(choice16.variant, "8.9gb");
 });
 
-test("runInteractiveSetup supports Esc back to Step 1 and arrow navigation to Qwen4", async (t) => {
+test("runInteractiveSetup supports Esc back to Step 1 and arrow navigation to secondary family", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-prompt-back-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const paths = resolvePingPaths(tmpDir);
@@ -97,22 +119,22 @@ test("runInteractiveSetup supports Esc back to Step 1 and arrow navigation to Qw
     stdout: tty.stdout,
   });
 
-  // Select Inkling-2-Mini, then press Esc to return to Step 1
+  // Select recommended Qwen4, then press Esc to return to Step 1
   tty.send("\r");
   await new Promise((r) => setImmediate(r));
   tty.send("\x1b");
   await new Promise((r) => setImmediate(r));
-  // Move down to Qwen4-35B-A3B and press Enter
+  // Move down to Inkling-2-Mini and press Enter
   tty.send("\x1b[B");
   tty.send("\r");
   await new Promise((r) => setImmediate(r));
-  // Select recommended Qwen4 variant (11.8gb)
+  // Select recommended Inkling variant (8.9gb)
   tty.send("\r");
 
   const choice = await promise;
   assert.ok(choice);
-  assert.equal(choice.family, "qwen4-35b-a3b");
-  assert.equal(choice.variant, "11.8gb");
+  assert.equal(choice.family, "inkling-2-mini");
+  assert.equal(choice.variant, "8.9gb");
 });
 
 test("runInteractiveSetup returns null on Ctrl+C", async (t) => {
@@ -146,7 +168,8 @@ test("runInteractiveSetup scrolls viewport cleanly on short terminals (18 rows)"
     stdout: tty.stdout,
   });
 
-  // Step 1 -> select Inkling-2-Mini (7 variants won't fit in 18 rows)
+  // Step 1 -> move down to Inkling-2-Mini (7 variants won't fit in 18 rows) and select
+  tty.send("\x1b[B");
   tty.send("\r");
   await new Promise((r) => setImmediate(r));
 

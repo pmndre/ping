@@ -19,7 +19,7 @@ function hw(overrides: Partial<HardwareProfile>): HardwareProfile {
   };
 }
 
-test("Inkling-2-Mini (drafted) is the #1 recommended default across Mac RAM tiers", () => {
+test("Hardware-aware recommendation picks Inkling on tight RAM/disk and Qwen4 when all-in-RAM fits", () => {
   const mac8 = selectPlan({ hardware: hw({ totalRamGb: 8 }) });
   assert.equal(mac8.family, "inkling-2-mini");
   assert.equal(mac8.engine, "lamq");
@@ -32,17 +32,24 @@ test("Inkling-2-Mini (drafted) is the #1 recommended default across Mac RAM tier
   assert.equal(mac16.family, "inkling-2-mini");
   assert.equal(mac16.variant, "8.9gb");
 
+  // 24+ GB Apple Silicon fits full all-in-RAM Qwen4 (no SSD split) comfortably.
   const mac24 = selectPlan({ hardware: hw({ totalRamGb: 24 }) });
-  assert.equal(mac24.family, "inkling-2-mini");
-  assert.equal(mac24.variant, "8.9gb");
+  assert.equal(mac24.family, "qwen4-35b-a3b");
+  assert.equal(mac24.variant, "11.8gb");
 
   const mac32 = selectPlan({ hardware: hw({ totalRamGb: 32 }) });
-  assert.equal(mac32.family, "inkling-2-mini");
-  assert.equal(mac32.variant, "11.2gb");
+  assert.equal(mac32.family, "qwen4-35b-a3b");
+  assert.equal(mac32.variant, "11.8gb");
 
   const mac64 = selectPlan({ hardware: hw({ totalRamGb: 64 }) });
-  assert.equal(mac64.family, "inkling-2-mini");
-  assert.equal(mac64.variant, "12.8gb");
+  assert.equal(mac64.family, "qwen4-35b-a3b");
+  assert.equal(mac64.variant, "14.0gb");
+
+  // Low free disk space on 24 GB Mac falls back to recommending Inkling (~9 GB vs ~20 GB).
+  const mac24TightDisk = selectPlan({ hardware: hw({ totalRamGb: 24, freeDiskGb: 14 }) });
+  assert.equal(mac24TightDisk.family, "inkling-2-mini");
+  assert.equal(mac24TightDisk.variant, "8.9gb");
+  assert.match(mac24TightDisk.reason, /free disk/i);
 });
 
 test("Qwen4-35B-A3B selects expected LAMQ tiers when requested explicitly", () => {
@@ -69,13 +76,23 @@ test("Qwen4-35B-A3B selects expected LAMQ tiers when requested explicitly", () =
 
 test("listFittingFamilies and listFittingVariants place recommended first and filter by RAM", () => {
   const mac8 = hw({ totalRamGb: 8 });
+  const mac16 = hw({ totalRamGb: 16 });
   const mac24 = hw({ totalRamGb: 24 });
+
+  const families16 = listFittingFamilies(mac16);
+  assert.equal(families16.length, 2);
+  assert.equal(families16[0]!.family.id, "inkling-2-mini");
+  assert.equal(families16[0]!.recommended, true);
+  assert.ok(families16[0]!.recommendationReason);
+  assert.equal(families16[1]!.family.id, "qwen4-35b-a3b");
+  assert.equal(families16[1]!.recommended, false);
 
   const families24 = listFittingFamilies(mac24);
   assert.equal(families24.length, 2);
-  assert.equal(families24[0]!.family.id, "inkling-2-mini");
+  assert.equal(families24[0]!.family.id, "qwen4-35b-a3b");
   assert.equal(families24[0]!.recommended, true);
-  assert.equal(families24[1]!.family.id, "qwen4-35b-a3b");
+  assert.ok(families24[0]!.recommendationReason);
+  assert.equal(families24[1]!.family.id, "inkling-2-mini");
   assert.equal(families24[1]!.recommended, false);
 
   const variants8 = listFittingVariants(mac8, "inkling-2-mini");
@@ -98,6 +115,7 @@ test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM and omits MLX-only flash spl
     gpu: { vendor: "nvidia", name: "RTX 3060 Laptop", vramGb: 6, cudaVersion: "12.8" },
   });
   const gpu6 = selectPlan({ hardware: cuda6 });
+  assert.equal(gpu6.family, "inkling-2-mini");
   assert.equal(gpu6.engine, "lamq");
   assert.equal(gpu6.device, "cuda");
   assert.equal(gpu6.variant, "3.9gb");
@@ -109,9 +127,21 @@ test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM and omits MLX-only flash spl
     gpu: { vendor: "nvidia", name: "RTX 4070", vramGb: 12, cudaVersion: "12.8" },
   });
   const gpu12 = selectPlan({ hardware: cuda12 });
+  assert.equal(gpu12.family, "inkling-2-mini");
   assert.equal(gpu12.variant, "8.9gb");
   const cudaVariants = listFittingVariants(cuda12, "inkling-2-mini");
   assert.equal(cudaVariants.some((v) => v.model.variant === "3.9-5.6gb"), false);
+
+  const gpu16 = selectPlan({
+    hardware: hw({
+      platform: "linux",
+      arch: "x64",
+      totalRamGb: 32,
+      gpu: { vendor: "nvidia", name: "RTX 4080", vramGb: 16, cudaVersion: "12.8" },
+    }),
+  });
+  assert.equal(gpu16.family, "qwen4-35b-a3b");
+  assert.equal(gpu16.variant, "11.8gb");
 
   const gpu24 = selectPlan({
     hardware: hw({
@@ -121,7 +151,8 @@ test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM and omits MLX-only flash spl
       gpu: { vendor: "nvidia", name: "RTX 4090", vramGb: 24, cudaVersion: "12.8" },
     }),
   });
-  assert.equal(gpu24.variant, "12.8gb");
+  assert.equal(gpu24.family, "qwen4-35b-a3b");
+  assert.equal(gpu24.variant, "14.0gb");
 });
 
 test("buildLamqLaunchSpec configures single-stream --drafter + fp16 for Inkling vs q8_0 for Qwen4", () => {
@@ -155,20 +186,32 @@ test("buildLamqLaunchSpec configures single-stream --drafter + fp16 for Inkling 
 });
 
 test("Windows always auto-selects llama.cpp and rejects forced lamq", () => {
-  const winNvidia = hw({
+  const winNvidia16 = hw({
     platform: "win32",
     arch: "x64",
     totalRamGb: 32,
     gpu: { vendor: "nvidia", name: "RTX 4080", vramGb: 16, cudaVersion: "12.4", vulkan: true },
   });
-  const plan = selectPlan({ hardware: winNvidia });
-  assert.equal(plan.family, "inkling-2-mini");
-  assert.equal(plan.engine, "llama");
-  assert.equal(plan.device, "cuda");
-  assert.equal(plan.variant, "ud-q2_k_xl");
-  assert.deepEqual(plan.model.renameSuffix, [".gguf_file", ".gguf"]);
+  const plan16 = selectPlan({ hardware: winNvidia16 });
+  assert.equal(plan16.family, "inkling-2-mini");
+  assert.equal(plan16.engine, "llama");
+  assert.equal(plan16.device, "cuda");
+  assert.equal(plan16.variant, "ud-q2_k_xl");
+  assert.deepEqual(plan16.model.renameSuffix, [".gguf_file", ".gguf"]);
 
-  assert.throws(() => selectPlan({ hardware: winNvidia, engine: "lamq" }), /not supported/i);
+  const winNvidia24 = hw({
+    platform: "win32",
+    arch: "x64",
+    totalRamGb: 64,
+    gpu: { vendor: "nvidia", name: "RTX 4090", vramGb: 24, cudaVersion: "12.4", vulkan: true },
+  });
+  const plan24 = selectPlan({ hardware: winNvidia24 });
+  assert.equal(plan24.family, "qwen4-35b-a3b");
+  assert.equal(plan24.engine, "llama");
+  assert.equal(plan24.device, "cuda");
+  assert.equal(plan24.variant, "ud-iq2_xxs");
+
+  assert.throws(() => selectPlan({ hardware: winNvidia16, engine: "lamq" }), /not supported/i);
 });
 
 test("AMD Vulkan enables GGML_VK_DISABLE_COOPMAT=1 and only adds Qwen4 MoE offload for Qwen4", () => {

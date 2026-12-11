@@ -325,6 +325,7 @@ export async function runInteractiveSetup(opts: {
           badge: f.recommended ? c.green("(recommended)") : undefined,
           meta: `${f.family.params} · best fit: ${f.recommendedVariant.shortLabel} (~${f.recommendedVariant.peakRamGb} GB RAM, ${recDisk.toFixed(1)} GB disk)`,
           details: [
+            ...(f.recommended && f.recommendationReason ? [`Why: ${f.recommendationReason}`] : []),
             f.family.tagline,
             `Speed: ${f.family.speedNote}`,
             `Reasoning: ${f.family.reasoningNote}`,
