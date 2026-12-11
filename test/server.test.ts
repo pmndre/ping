@@ -319,4 +319,14 @@ srv.listen(port, "127.0.0.1");
   assert.equal(r2.status, 200);
   assert.equal(r1.body.choices[0].message.content, "echo:first");
   assert.equal(r2.body.choices[0].message.content, "echo:second");
+
+  // Status should report tracked request activity accurately.
+  const statusRes = (await (await fetch(`${url}/ping/status`)).json()) as any;
+  assert.equal(statusRes.activity.active, 0);
+  assert.equal(statusRes.activity.queued, 0);
+  assert.equal(statusRes.activity.total, 2);
+  assert.equal(statusRes.activity.recent.length, 2);
+  assert.equal(statusRes.activity.recent[0].state, "done");
+  assert.equal(statusRes.activity.recent[0].statusCode, 200);
+  assert.equal(statusRes.activity.recent[0].path, "/v1/chat/completions");
 });

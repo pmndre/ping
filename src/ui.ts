@@ -1,5 +1,5 @@
 import { buildPineModelsConfig } from "./pine-config.js";
-import type { DaemonPhase, PingStatus, TransferProgress } from "./types.js";
+import type { DaemonPhase, PingStatus, TrackedRequest, TransferProgress } from "./types.js";
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -108,6 +108,22 @@ function isAnimatedPhase(phase: DaemonPhase): boolean {
   );
 }
 
+function isAnimatedStatus(status: PingStatus): boolean {
+  if (isAnimatedPhase(status.phase)) return true;
+  if (status.activity && (status.activity.active > 0 || status.activity.queued > 0)) return true;
+  return false;
+}
+
+export function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0.0s";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m${String(s).padStart(2, "0")}s`;
+}
+
 function truncateMiddle(text: string, maxLen: number): string {
   if (maxLen <= 0) return "";
   if (text.length <= maxLen) return text;
@@ -171,7 +187,7 @@ export class TerminalUI {
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPINNER.length;
       if (this.lastStatus && !this.closed) {
-        if (!isAnimatedPhase(this.lastStatus.phase)) {
+        if (!isAnimatedStatus(this.lastStatus)) {
           this.stopTimer();
           return;
         }
@@ -192,7 +208,7 @@ export class TerminalUI {
     this.lastStatus = status;
     if (this.isTty) {
       if (!this.closed) {
-        if (isAnimatedPhase(status.phase)) {
+        if (isAnimatedStatus(status)) {
           if (!this.timer) this.start();
         } else {
           this.stopTimer();
@@ -203,13 +219,16 @@ export class TerminalUI {
     }
 
     // Non-TTY clean single-line output.
+    const latest = status.activity?.recent[0];
     const line = status.progress
       ? renderPlainProgress(status.progress)
-      : status.phase === "ready"
-        ? `ping ready on ${status.url}/v1 (${status.modelId} · ${status.engine}/${status.device} · ${status.label})`
-        : status.phase === "error"
-          ? `ping error: ${status.lastError ?? "unknown"}`
-          : `[${status.phase}] ${status.label ?? status.url}`;
+      : latest && status.phase === "ready"
+        ? `[req #${latest.id}] ${latest.method} ${latest.path} (${latest.client}) -> ${latest.state}${latest.statusCode ? ` ${latest.statusCode}` : ""}${latest.durationMs !== undefined ? ` (${formatDurationMs(latest.durationMs)})` : ""}`
+        : status.phase === "ready"
+          ? `ping ready on ${status.url}/v1 (${status.modelId} · ${status.engine}/${status.device} · ${status.label})`
+          : status.phase === "error"
+            ? `ping error: ${status.lastError ?? "unknown"}`
+            : `[${status.phase}] ${status.label ?? status.url}`;
     if (line !== this.lastPlainLine) {
       this.lastPlainLine = line;
       this.stream.write(`${line}\n`);
@@ -343,24 +362,77 @@ export class TerminalUI {
     } else if (status.phase === "error" && status.lastError) {
       lines.push("");
       lines.push(`  ${c.red("Error:")} ${status.lastError.split("\n")[0]}`);
-    } else if (status.phase === "ready") {
-      const pineJson = JSON.stringify(
-        buildPineModelsConfig({
-          host: status.host,
-          port: status.port,
-          modelId: status.modelId,
-          contextWindow: status.context ?? 32768,
-        }),
-        null,
-        2,
-      );
+    } else if (status.phase === "ready" || status.phase === "idle") {
+      const act = status.activity;
+      const hasTraffic = Boolean(act && (act.total > 0 || act.recent.length > 0));
+      const summaryParts: string[] = [];
+      if (act && act.active > 0) summaryParts.push(c.cyan(`${act.active} active`));
+      if (act && act.queued > 0) summaryParts.push(c.yellow(`${act.queued} queued`));
+      if (summaryParts.length === 0) summaryParts.push(c.dim("idle"));
+      if (act) summaryParts.push(c.dim(`${act.total} ${act.total === 1 ? "request" : "requests"}`));
+
       lines.push("");
-      lines.push(`  ${c.dim("Pine models.json")} ${c.gray("(copy or run `pingd pine-config`)")}:`);
-      for (const jsonLine of pineJson.split("\n")) {
-        lines.push(`  ${c.gray(jsonLine)}`);
+      lines.push(`  ${c.dim("Clients   ")}  ${summaryParts.join(c.gray(" · "))}`);
+
+      if (act && act.recent.length > 0) {
+        const formatReq = (r: TrackedRequest): string => {
+          const elapsed =
+            r.durationMs !== undefined
+              ? formatDurationMs(r.durationMs)
+              : formatDurationMs(Math.max(0, Date.now() - Date.parse(r.startedAt)));
+          const icon =
+            r.state === "active"
+              ? spin
+              : r.state === "retrying"
+                ? c.yellow("↻")
+                : r.state === "queued"
+                  ? c.yellow("◌")
+                  : r.state === "done"
+                    ? c.green("✓")
+                    : r.state === "aborted"
+                      ? c.yellow("⊘")
+                      : c.red("✖");
+          const stateText =
+            r.state === "active"
+              ? c.cyan(`running (${elapsed})`)
+              : r.state === "retrying"
+                ? c.yellow(`waiting for GPU (${elapsed})`)
+                : r.state === "queued"
+                  ? c.yellow(`queued (${elapsed})`)
+                  : r.state === "done"
+                    ? c.green(`${r.statusCode ?? 200}`) + c.dim(` · ${elapsed}`)
+                    : r.state === "aborted"
+                      ? c.yellow("aborted") + c.dim(` · ${elapsed}`)
+                      : c.red(`${r.statusCode ?? "err"}`) + c.dim(` · ${elapsed}`);
+          const streamTag = r.stream ? c.dim(" [sse]") : "";
+          return `    ${icon} ${c.dim(`#${r.id}`)}  ${r.method} ${r.path}${streamTag}  ${c.gray(r.client)}  ${stateText}`;
+        };
+
+        for (const r of act.recent.slice(0, 5)) {
+          lines.push(formatReq(r));
+        }
       }
+
+      if (!hasTraffic && status.phase === "ready") {
+        const pineJson = JSON.stringify(
+          buildPineModelsConfig({
+            host: status.host,
+            port: status.port,
+            modelId: status.modelId,
+            contextWindow: status.context ?? 32768,
+          }),
+          null,
+          2,
+        );
+        lines.push("");
+        lines.push(`  ${c.dim("Pine models.json")} ${c.gray("(copy or run `pingd pine-config`)")}:`);
+        for (const jsonLine of pineJson.split("\n")) {
+          lines.push(`  ${c.gray(jsonLine)}`);
+        }
+      }
+
       lines.push("");
-      lines.push(`  ${c.dim("Dashboard:")} ${c.cyan(status.url)}  ${c.dim("·  pingd setup to switch model  ·  Ctrl+C to stop")}`);
+      lines.push(`  ${c.dim("Dashboard:")} ${c.cyan(status.url)}  ${c.dim("·  pingd pine-config  ·  pingd setup  ·  Ctrl+C to stop")}`);
     }
 
     // Clip every line strictly to maxCols so nothing can ever soft-wrap and break cursor math.
@@ -447,6 +519,7 @@ export function renderWebDashboardHtml(): string {
     <div class="k">Engine</div><div id="engine" class="v">—</div>
     <div class="k">Hardware</div><div id="hw" class="v">—</div>
     <div class="k">Footprint</div><div id="mem" class="v">—</div>
+    <div class="k">Clients</div><div id="traffic" class="v">—</div>
   </div>
   <div id="prog" class="prog">
     <div class="row"><span id="plabel">Downloading...</span><span id="ppct">0%</span></div>
@@ -499,6 +572,14 @@ export function renderWebDashboardHtml(): string {
     $("engine").textContent = s.engine ? s.engine + " / " + s.device + (s.context ? " · ctx " + s.context : "") : "detecting...";
     $("hw").textContent = s.hardware ? s.hardware.gpu.name + " · " + s.hardware.totalRamGb + " GB RAM" : "probing...";
     $("mem").textContent = s.peakRamGb ? "~" + s.peakRamGb + " GB RAM · ~" + s.diskGb + " GB disk" : "—";
+    if (s.activity) {
+      const parts = [];
+      if (s.activity.active) parts.push(s.activity.active + " active");
+      if (s.activity.queued) parts.push(s.activity.queued + " queued");
+      if (!parts.length) parts.push("idle");
+      parts.push(s.activity.total + " total");
+      $("traffic").textContent = parts.join(" · ");
+    }
     $("testBtn").disabled = !s.ready;
     refreshPineConfig();
 

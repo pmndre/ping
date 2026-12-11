@@ -26,7 +26,7 @@ import {
 import { buildPineModelsConfig } from "./pine-config.js";
 import { runInteractiveSetup } from "./prompt.js";
 import { clearPidState, PingServer, writePidState } from "./server.js";
-import { formatBytes, renderPlainProgress, TerminalUI } from "./ui.js";
+import { formatBytes, formatDurationMs, renderPlainProgress, TerminalUI } from "./ui.js";
 import {
   DEFAULT_HOST,
   DEFAULT_PORT,
@@ -475,6 +475,30 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
   if (status.engine) console.log(`engine:   ${status.engine} (${status.device})`);
   if (status.context) console.log(`context:  ${status.context}`);
   console.log(`pid:      ${status.pid} (restarts: ${status.restarts})`);
+  if (status.activity) {
+    const a = status.activity;
+    console.log(`clients:  ${a.active} active, ${a.queued} queued, ${a.total} total`);
+    for (const r of a.recent.slice(0, 5)) {
+      const elapsed =
+        r.durationMs !== undefined
+          ? formatDurationMs(r.durationMs)
+          : formatDurationMs(Math.max(0, Date.now() - Date.parse(r.startedAt)));
+      const tag = r.stream ? " [sse]" : "";
+      const stateStr =
+        r.state === "done"
+          ? `${r.statusCode ?? 200} (${elapsed})`
+          : r.state === "active"
+            ? `running (${elapsed})`
+            : r.state === "retrying"
+              ? `waiting for GPU (${elapsed})`
+              : r.state === "queued"
+                ? `queued (${elapsed})`
+                : r.state === "aborted"
+                  ? `aborted (${elapsed})`
+                  : `${r.statusCode ?? "error"} (${elapsed})`;
+      console.log(`          #${r.id} ${r.method} ${r.path}${tag}  ${r.client}  ${stateStr}`);
+    }
+  }
   if (status.progress) console.log(`progress: ${renderPlainProgress(status.progress)}`);
   if (status.lastError) console.log(`error:    ${status.lastError}`);
 }

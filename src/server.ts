@@ -19,7 +19,9 @@ import {
   type HardwareProfile,
   PACKAGE_VERSION,
   type PingStatus,
+  type RequestState,
   type ServeOptions,
+  type TrackedRequest,
   type TransferProgress,
 } from "./types.js";
 
@@ -77,6 +79,9 @@ export class PingServer {
   private initPromise: Promise<void> | null = null;
   private inferenceBusy = false;
   private readonly inferenceQueue: Array<{ grant: () => void; cancel: () => void }> = [];
+  private nextRequestId = 1;
+  private totalRequests = 0;
+  private readonly recentRequests: TrackedRequest[] = [];
 
   constructor(opts: ServeOptions = {}, hooks: PingServerHooks = {}) {
     this.opts = opts;
@@ -116,6 +121,12 @@ export class PingServer {
       lastError: this.lastError,
       progress: this.progress,
       hardware: this.hardware ?? undefined,
+      activity: {
+        active: this.recentRequests.filter((r) => r.state === "active" || r.state === "retrying").length,
+        queued: this.recentRequests.filter((r) => r.state === "queued").length,
+        total: this.totalRequests,
+        recent: this.recentRequests.slice(0, 5).map((r) => ({ ...r })),
+      },
     };
   }
 
@@ -527,6 +538,60 @@ export class PingServer {
     writeJson(res, 404, { error: { message: `Not found: ${method} ${pathname}`, type: "not_found" } });
   }
 
+  private formatClient(req: http.IncomingMessage): string {
+    const raw = req.socket.remoteAddress ?? "local";
+    return raw.startsWith("::ffff:") ? raw.slice(7) : raw;
+  }
+
+  private beginTrackedRequest(
+    req: http.IncomingMessage,
+    targetPath: string,
+    initialState: RequestState,
+    meta?: { model?: string; stream?: boolean },
+  ): { entry: TrackedRequest; startedMs: number } {
+    const startedMs = Date.now();
+    this.totalRequests += 1;
+    const entry: TrackedRequest = {
+      id: this.nextRequestId++,
+      method: req.method ?? "GET",
+      path: targetPath.split("?")[0]!,
+      client: this.formatClient(req),
+      model: meta?.model,
+      stream: meta?.stream,
+      state: initialState,
+      startedAt: new Date(startedMs).toISOString(),
+    };
+    this.recentRequests.unshift(entry);
+    if (this.recentRequests.length > 16) {
+      // Keep active/queued entries first, then newest completed entries.
+      const keepActive = this.recentRequests.filter(
+        (r) => r.state === "active" || r.state === "queued" || r.state === "retrying",
+      );
+      const keepDone = this.recentRequests
+        .filter((r) => r.state !== "active" && r.state !== "queued" && r.state !== "retrying")
+        .slice(0, Math.max(5, 16 - keepActive.length));
+      this.recentRequests.length = 0;
+      this.recentRequests.push(...keepActive, ...keepDone);
+      this.recentRequests.sort((a, b) => b.id - a.id);
+    }
+    this.emitStatus();
+    return { entry, startedMs };
+  }
+
+  private updateTrackedRequest(
+    entry: TrackedRequest,
+    startedMs: number,
+    state: RequestState,
+    statusCode?: number,
+  ): void {
+    entry.state = state;
+    if (statusCode !== undefined) entry.statusCode = statusCode;
+    if (state === "done" || state === "aborted" || state === "error") {
+      entry.durationMs = Math.max(0, Date.now() - startedMs);
+    }
+    this.emitStatus();
+  }
+
   private acquireInferenceSlot(res: http.ServerResponse): Promise<boolean> {
     if (!this.inferenceBusy) {
       this.inferenceBusy = true;
@@ -628,12 +693,16 @@ export class PingServer {
       return;
     }
 
+    const { entry, startedMs } = this.beginTrackedRequest(req, targetPath, "active");
     this.supervisor.beginRequest();
     let ended = false;
-    const finish = () => {
+    let finalState: RequestState | null = null;
+    const finish = (state: RequestState = "done", statusCode?: number) => {
       if (!ended) {
         ended = true;
+        finalState = state;
         this.supervisor?.endRequest();
+        this.updateTrackedRequest(entry, startedMs, state, statusCode);
       }
     };
 
@@ -650,20 +719,21 @@ export class PingServer {
         headers,
       },
       (upstreamRes) => {
+        const code = upstreamRes.statusCode ?? 502;
         const resHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
         resHeaders["access-control-allow-origin"] = "*";
-        res.writeHead(upstreamRes.statusCode ?? 502, resHeaders);
+        res.writeHead(code, resHeaders);
         upstreamRes.pipe(res);
-        upstreamRes.on("end", finish);
+        upstreamRes.on("end", () => finish(code >= 500 ? "error" : "done", code));
         upstreamRes.on("error", () => {
-          finish();
+          finish("error", code);
           if (!res.writableEnded) res.end();
         });
       },
     );
 
     upstreamReq.on("error", (err) => {
-      finish();
+      finish("error", 502);
       if (!res.headersSent) {
         writeJson(res, 502, {
           error: {
@@ -680,8 +750,10 @@ export class PingServer {
     res.on("close", () => {
       if (!res.writableEnded) {
         upstreamReq.destroy();
+        if (!finalState) finish("aborted");
+      } else {
+        finish();
       }
-      finish();
     });
 
     req.pipe(upstreamReq);
@@ -705,8 +777,32 @@ export class PingServer {
 
     if (res.writableEnded || res.destroyed) return;
 
+    let meta: { model?: string; stream?: boolean } | undefined;
+    try {
+      const parsed = JSON.parse(body.toString("utf8")) as { model?: unknown; stream?: unknown };
+      meta = {
+        model: typeof parsed.model === "string" ? parsed.model : undefined,
+        stream: typeof parsed.stream === "boolean" ? parsed.stream : undefined,
+      };
+    } catch {}
+
+    const willQueue = this.inferenceBusy;
+    const { entry, startedMs } = this.beginTrackedRequest(
+      req,
+      targetPath,
+      willQueue ? "queued" : "active",
+      meta,
+    );
+
     const granted = await this.acquireInferenceSlot(res);
-    if (!granted) return;
+    if (!granted) {
+      this.updateTrackedRequest(entry, startedMs, "aborted");
+      return;
+    }
+
+    if (entry.state !== "active") {
+      this.updateTrackedRequest(entry, startedMs, "active");
+    }
 
     this.supervisor?.beginRequest();
     let released = false;
@@ -728,6 +824,8 @@ export class PingServer {
     let activeUpstream: http.ClientRequest | null = null;
     let retryTimer: NodeJS.Timeout | null = null;
     let retryWake: (() => void) | null = null;
+    let finalCode: number | undefined;
+    let finishedState: RequestState = "done";
 
     const wakeRetry = () => {
       if (retryTimer) {
@@ -744,6 +842,7 @@ export class PingServer {
     const onClientClose = () => {
       if (res.writableEnded) return;
       clientClosed = true;
+      finishedState = "aborted";
       wakeRetry();
       if (activeUpstream) {
         activeUpstream.destroy();
@@ -759,10 +858,14 @@ export class PingServer {
       this.abortController.signal.removeEventListener("abort", wakeRetry);
       wakeRetry();
       releaseAll();
+      this.updateTrackedRequest(entry, startedMs, finishedState, finalCode);
     };
 
     try {
       while (!clientClosed && !this.abortController.signal.aborted) {
+        if (entry.state !== "active") {
+          this.updateTrackedRequest(entry, startedMs, "active");
+        }
         const result = await new Promise<"done" | "busy">((resolve, reject) => {
           const upstreamReq = http.request(
             {
@@ -785,6 +888,8 @@ export class PingServer {
                     resolve("busy");
                     return;
                   }
+                  finalCode = 503;
+                  finishedState = "error";
                   if (!clientClosed && !res.headersSent) {
                     const resHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
                     resHeaders["access-control-allow-origin"] = "*";
@@ -800,6 +905,8 @@ export class PingServer {
                 return;
               }
 
+              finalCode = statusCode;
+              finishedState = statusCode >= 500 ? "error" : "done";
               const resHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
               resHeaders["access-control-allow-origin"] = "*";
               res.writeHead(statusCode, resHeaders);
@@ -810,6 +917,7 @@ export class PingServer {
               });
               upstreamRes.on("error", () => {
                 activeUpstream = null;
+                finishedState = "error";
                 if (!res.writableEnded) res.end();
                 resolve("done");
               });
@@ -833,6 +941,7 @@ export class PingServer {
 
         // Backend is still finishing a previously cancelled prefill; wait briefly and retry.
         attempt += 1;
+        this.updateTrackedRequest(entry, startedMs, "retrying");
         const delayMs = Math.min(1500, 250 * attempt);
         if (attempt === 1) {
           this.hooks.onLog?.("backend busy (previous request still unwinding); waiting to retry...");
@@ -847,6 +956,8 @@ export class PingServer {
         });
       }
     } catch (err) {
+      finishedState = "error";
+      finalCode = 502;
       if (!clientClosed && !res.headersSent) {
         writeJson(res, 502, {
           error: {

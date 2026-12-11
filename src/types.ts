@@ -133,6 +133,28 @@ export interface TransferProgress {
   currentFile?: string;
 }
 
+export type RequestState = "queued" | "retrying" | "active" | "done" | "aborted" | "error";
+
+export interface TrackedRequest {
+  id: number;
+  method: string;
+  path: string;
+  client: string;
+  model?: string;
+  stream?: boolean;
+  state: RequestState;
+  statusCode?: number;
+  startedAt: string;
+  durationMs?: number;
+}
+
+export interface ServerActivity {
+  active: number;
+  queued: number;
+  total: number;
+  recent: TrackedRequest[];
+}
+
 export interface PingStatus {
   ok: boolean;
   ready: boolean;
@@ -160,6 +182,7 @@ export interface PingStatus {
   lastError?: string;
   progress?: TransferProgress;
   hardware?: HardwareProfile;
+  activity?: ServerActivity;
 }
 
 export interface ServeOptions {

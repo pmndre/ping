@@ -95,3 +95,112 @@ test("TerminalUI never wraps lines past terminal columns and stops ticking when 
     ui.finish();
   }
 });
+
+test("TerminalUI renders live client connections, ticks while active, and stops when idle", async () => {
+  const cols = 80;
+  const { stream, writes } = createMockTty(cols);
+  const ui = new TerminalUI(stream);
+  const nowIso = new Date().toISOString();
+
+  const readyBase: PingStatus = {
+    ok: true,
+    ready: true,
+    phase: "ready",
+    version: "0.1.0",
+    pid: 1234,
+    host: "127.0.0.1",
+    port: 7464,
+    url: "http://127.0.0.1:7464",
+    modelId: "qwen4-35b-a3b",
+    engine: "lamq",
+    device: "mlx",
+    label: "Qwen4-35B-A3B LAMQ 11.8 GB",
+    peakRamGb: 11.8,
+    startedAt: nowIso,
+    restarts: 0,
+  };
+
+  ui.update({
+    ...readyBase,
+    activity: {
+      active: 1,
+      queued: 1,
+      total: 2,
+      recent: [
+        {
+          id: 2,
+          method: "POST",
+          path: "/v1/chat/completions",
+          client: "127.0.0.1",
+          model: "qwen4-35b-a3b",
+          stream: true,
+          state: "queued",
+          startedAt: nowIso,
+        },
+        {
+          id: 1,
+          method: "POST",
+          path: "/v1/chat/completions",
+          client: "127.0.0.1",
+          model: "qwen4-35b-a3b",
+          stream: true,
+          state: "active",
+          startedAt: nowIso,
+        },
+      ],
+    },
+  });
+
+  const activeFrame = writes.at(-1)!.replace(ANSI_RE, "");
+  assert.match(activeFrame, /Clients/);
+  assert.match(activeFrame, /1 active/);
+  assert.match(activeFrame, /1 queued/);
+  assert.match(activeFrame, /#1/);
+  assert.match(activeFrame, /#2/);
+  assert.match(activeFrame, /running/);
+  assert.match(activeFrame, /queued/);
+
+  // Timer should tick while a request is active/queued so elapsed times update live.
+  const countBeforeTick = writes.length;
+  await new Promise((r) => setTimeout(r, 220));
+  assert.ok(writes.length > countBeforeTick, "Expected live timer ticks while requests are active");
+
+  // Once requests finish, spinner must stop ticking.
+  ui.update({
+    ...readyBase,
+    activity: {
+      active: 0,
+      queued: 0,
+      total: 2,
+      recent: [
+        {
+          id: 2,
+          method: "POST",
+          path: "/v1/chat/completions",
+          client: "127.0.0.1",
+          model: "qwen4-35b-a3b",
+          stream: true,
+          state: "done",
+          statusCode: 200,
+          startedAt: nowIso,
+          durationMs: 1420,
+        },
+      ],
+    },
+  });
+  const countAtIdle = writes.length;
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(writes.length, countAtIdle, "Spinner kept redrawing after requests finished");
+
+  for (const chunk of writes) {
+    for (const rawLine of chunk.split("\n")) {
+      const visible = rawLine.replace(ANSI_RE, "").replace(/\r/g, "");
+      assert.ok(
+        visible.length <= cols - 1,
+        `Line exceeded ${cols - 1} cols (got ${visible.length}): ${JSON.stringify(visible)}`,
+      );
+    }
+  }
+
+  ui.finish();
+});
