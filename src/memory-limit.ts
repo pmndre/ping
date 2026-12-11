@@ -325,7 +325,6 @@ export async function acquireMacosMemoryGuard(opts: {
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
   });
-  child.unref();
 
   const ready = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
     let stdoutBuf = "";
@@ -333,7 +332,6 @@ export async function acquireMacosMemoryGuard(opts: {
     const timer = setTimeout(() => {
       resolve({ ok: false, error: "timed out waiting for sysctl guard" });
     }, 6000);
-    timer.unref();
 
     const onStdout = (chunk: Buffer) => {
       stdoutBuf += chunk.toString("utf8");
@@ -385,6 +383,8 @@ export async function acquireMacosMemoryGuard(opts: {
     };
   }
 
+  child.unref();
+
   let released = false;
   const release = async (): Promise<void> => {
     if (released) return;
@@ -394,8 +394,11 @@ export async function acquireMacosMemoryGuard(opts: {
         resolve();
         return;
       }
-      const timer = setTimeout(resolve, 2500);
-      timer.unref();
+      child.ref();
+      const timer = setTimeout(() => {
+        child.unref();
+        resolve();
+      }, 2500);
       child.once("exit", () => {
         clearTimeout(timer);
         resolve();
