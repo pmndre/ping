@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { readMacosWiredLimitMb, withMacosMemoryLimit } from "./memory-limit.js";
 import type { GpuInfo, HardwareProfile } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -183,7 +184,7 @@ export async function probeHardware(dataDir: string): Promise<HardwareProfile> {
     }
   }
 
-  return {
+  const hw: HardwareProfile = {
     platform,
     arch,
     cpuModel,
@@ -193,4 +194,11 @@ export async function probeHardware(dataDir: string): Promise<HardwareProfile> {
     freeDiskGb,
     gpu,
   };
+
+  if (platform === "darwin" && arch === "arm64") {
+    const activeWiredLimitMb = await readMacosWiredLimitMb();
+    return withMacosMemoryLimit(hw, { activeWiredLimitMb });
+  }
+
+  return hw;
 }

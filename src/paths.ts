@@ -92,9 +92,17 @@ export function readSavedConfig(paths: PingPaths): SavedConfig | null {
       variant?: unknown;
       engine?: SavedConfig["engine"];
       idleTimeoutMin?: unknown;
+      macosOsReserveGb?: unknown;
       savedAt?: unknown;
     };
     if (!raw || typeof raw !== "object") return null;
+
+    const macosOsReserveGb =
+      typeof raw.macosOsReserveGb === "number" &&
+      Number.isFinite(raw.macosOsReserveGb) &&
+      raw.macosOsReserveGb >= 0
+        ? raw.macosOsReserveGb
+        : undefined;
 
     if (Array.isArray(raw.models)) {
       const models: SavedModelEntry[] = [];
@@ -116,6 +124,7 @@ export function readSavedConfig(paths: PingPaths): SavedConfig | null {
         models,
         engine: raw.engine,
         idleTimeoutMin: typeof raw.idleTimeoutMin === "number" ? raw.idleTimeoutMin : undefined,
+        macosOsReserveGb,
         savedAt: typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString(),
       };
     }
@@ -125,6 +134,7 @@ export function readSavedConfig(paths: PingPaths): SavedConfig | null {
       return {
         models: [{ family: raw.model, variant: raw.variant }],
         engine: raw.engine,
+        macosOsReserveGb,
         savedAt: typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString(),
       };
     }

@@ -549,6 +549,10 @@ export function maxComfortableRamGb(hw: HardwareProfile, engine: EngineKind, dev
     // Discrete VRAM doesn't share with OS; leave ~1.2 GB for KV + kernels.
     return Math.max(4, budget - 1.2);
   }
+  if (device === "mlx" && hw.macosMemory?.customLimitActive) {
+    // OS reserve is already carved out by iogpu.wired_limit_mb; leave ~1.2 GB for KV + Metal runtime.
+    return Math.max(4, hw.macosMemory.gpuLimitGb - 1.2);
+  }
   // Unified / system RAM: keep ~22% (at least 2.5 GB) free for OS, Pine, and KV cache.
   return Math.max(4, Math.min(budget * 0.78, budget - 2.5));
 }
@@ -560,11 +564,22 @@ function pickRecommendedVariant(
   device: ExecutionPlan["device"],
 ): string {
   const budget = effectiveMemoryBudgetGb(hw, engine, device);
+  const customMlxGpuGb =
+    device === "mlx" && hw.macosMemory?.customLimitActive ? hw.macosMemory.gpuLimitGb : null;
 
   if (family === "inkling-2-mini") {
     if (engine === "lamq") {
       if (device === "mlx") {
-        // Value both speed (drafted tok/s + prefill) and reasoning quality while preserving KV headroom.
+        if (customMlxGpuGb !== null) {
+          // Dedicated wired GPU pool (OS reserve already subtracted); leave ~1.2–1.5 GB for KV + drafter.
+          if (customMlxGpuGb < 6.8) return "3.9gb";
+          if (customMlxGpuGb < 7.8) return "4.7gb";
+          if (customMlxGpuGb < 11.2) return "5.4gb";
+          if (customMlxGpuGb < 13.5) return "8.9gb";
+          if (customMlxGpuGb < 15.0) return "11.2gb";
+          return "12.8gb";
+        }
+        // Default macOS (~75% GPU cap): value speed + reasoning while preserving OS & KV headroom.
         if (budget <= 8) return "3.9gb";
         if (budget <= 12) return "5.4gb";
         if (budget <= 24) return "8.9gb";
@@ -588,6 +603,13 @@ function pickRecommendedVariant(
   // qwen4-35b-a3b
   if (engine === "lamq") {
     if (device === "mlx") {
+      if (customMlxGpuGb !== null) {
+        // Dedicated wired GPU pool (OS reserve already subtracted):
+        // >=13.2 GB fits full in-RAM 11.8gb; >=17.5 GB fits 14.0gb comfortably with KV cache.
+        if (customMlxGpuGb < 13.2) return "3.5-17.1gb";
+        if (customMlxGpuGb < 17.5) return "11.8gb";
+        return "14.0gb";
+      }
       if (budget <= 16) return "3.5-17.1gb";
       if (budget <= 32) return "11.8gb";
       return "14.0gb";
@@ -681,7 +703,12 @@ export function pickRecommendedFamily(
   }
 
   if (engine === "lamq") {
-    const memUnit = device === "cuda" ? `${hw.gpu.vramGb} GB VRAM` : `${hw.totalRamGb} GB unified RAM`;
+    const memUnit =
+      device === "cuda"
+        ? `${hw.gpu.vramGb} GB VRAM`
+        : hw.macosMemory?.customLimitActive
+          ? `${hw.macosMemory.gpuLimitGb} GB GPU RAM (${hw.macosMemory.osReserveGb} GB left for macOS)`
+          : `${hw.totalRamGb} GB unified RAM`;
     if (!qwen4.isSplit && qwen4.peakRamGb <= maxRam) {
       return {
         family: "qwen4-35b-a3b",

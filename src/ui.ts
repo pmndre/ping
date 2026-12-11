@@ -297,8 +297,11 @@ export class TerminalUI {
     };
 
     const fieldWidth = Math.max(12, contentCols - 16);
+    const hwMemSplit = status.hardware?.macosMemory?.customLimitActive
+      ? ` (${status.hardware.macosMemory.gpuLimitGb} GB ping / ${status.hardware.macosMemory.osReserveGb} GB OS)`
+      : "";
     const hwText = status.hardware
-      ? `${status.hardware.gpu.name} · ${status.hardware.totalRamGb} GB RAM · ${status.hardware.freeDiskGb} GB free`
+      ? `${status.hardware.gpu.name} · ${status.hardware.totalRamGb} GB RAM${hwMemSplit} · ${status.hardware.freeDiskGb} GB free`
       : "inspecting system...";
     const rtText = status.engine
       ? status.engine === "lamq"
@@ -419,7 +422,7 @@ export class TerminalUI {
           return `    ${icon} ${c.dim(`#${r.id}`)}  ${r.method} ${r.path}${streamTag}${modelTag}  ${c.gray(r.client)}  ${stateText}`;
         };
 
-        for (const r of act.recent.slice(0, 5)) {
+        for (const r of act.recent.slice(0, 6)) {
           lines.push(formatReq(r));
         }
       }

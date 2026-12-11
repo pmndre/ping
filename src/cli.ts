@@ -22,6 +22,15 @@ import {
   removeModelFiles,
 } from "./installed.js";
 import {
+  acquireMacosMemoryGuard,
+  computeWiredLimitMb,
+  MACOS_WIRED_LIMIT_KEY,
+  type MacosMemoryGuard,
+  startDaemonMacosMemoryWatchdog,
+  supportsMacosWiredLimit,
+  withMacosMemoryLimit,
+} from "./memory-limit.js";
+import {
   ensureDir,
   type PingPaths,
   readSavedConfig,
@@ -335,11 +344,20 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
   const enginePref: EnginePreference =
     opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
 
-  const commit = await runInteractiveSetup({ hardware, paths, enginePref });
+  const commit = await runInteractiveSetup({
+    hardware,
+    paths,
+    enginePref,
+    savedOsReserveGb: saved?.macosOsReserveGb,
+  });
   if (!commit) {
     console.log("Setup cancelled.");
     return;
   }
+
+  const effectiveHardware = withMacosMemoryLimit(hardware, {
+    osReserveGb: commit.macosOsReserveGb,
+  });
 
   // 1. Remove unchecked installed or partially downloaded models.
   const removedLabels: string[] = [];
@@ -362,7 +380,7 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
         const m = commit.toInstall[i]!;
         await downloadModelWithRuntime({
           paths,
-          hardware,
+          hardware: effectiveHardware,
           model: m,
           enginePref,
           ensureRuntime: i === 0,
@@ -371,7 +389,7 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
         });
       }
       const last = commit.toInstall[commit.toInstall.length - 1]!;
-      const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
+      const { engine, device } = resolveEngineAndDevice(effectiveHardware, enginePref);
       ui?.updatePull({
         version: PACKAGE_VERSION,
         label: `Downloaded ${commit.toInstall.length} ${commit.toInstall.length === 1 ? "model" : "models"}`,
@@ -397,13 +415,21 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
     }
   }
 
-  // 3. Persist updated model list to ~/.ping/config.json.
+  // 3. Persist updated model list + macOS memory preference to ~/.ping/config.json.
   writeSavedConfig(paths, {
     models: commit.selected.map((m) => ({ family: m.family, variant: m.variant })),
     engine: opts.engine && opts.engine !== "auto" ? opts.engine : saved?.engine,
     idleTimeoutMin: opts.idleTimeoutMin ?? saved?.idleTimeoutMin,
+    macosOsReserveGb: commit.macosOsReserveGb,
     savedAt: new Date().toISOString(),
   });
+
+  if (effectiveHardware.macosMemory?.customLimitActive) {
+    const mem = effectiveHardware.macosMemory;
+    console.log(
+      `macOS GPU limit configured: ${mem.gpuLimitGb} GB for ping · ${mem.osReserveGb} GB for macOS & apps (${MACOS_WIRED_LIMIT_KEY}=${mem.wiredLimitMb}; applied on \`pingd\` startup and restored automatically on exit).`,
+    );
+  }
 
   if (commit.selected.length === 0) {
     console.log("No models installed. Run `pingd setup` again whenever you want to add one.");
@@ -419,13 +445,42 @@ async function cmdServe(opts: ServeOptions): Promise<void> {
   ensureDir(paths.home);
   rotateLogIfLarge(paths.logFile);
 
-  const ui = !opts.json && !opts.quiet ? new TerminalUI(process.stdout) : null;
-  ui?.start();
-
   const logStream = fs.createWriteStream(paths.logFile, { flags: "a" });
   const writeLog = (line: string) => {
     logStream.write(`${new Date().toISOString()} ${line}\n`);
   };
+
+  // On Apple Silicon, raise iogpu.wired_limit_mb before starting TerminalUI
+  // using a crash-safe pipe-bound root guard that restores the default on exit/crash.
+  let memoryGuard: MacosMemoryGuard | null = null;
+  const saved = readSavedConfig(paths);
+  if (!process.env.PING_MACOS_LIMIT_MANAGED && saved?.macosOsReserveGb !== undefined) {
+    const hw = await probeHardware(paths.home);
+    if (supportsMacosWiredLimit(hw)) {
+      const guard = await acquireMacosMemoryGuard({
+        totalRamGb: hw.totalRamGb,
+        osReserveGb: saved.macosOsReserveGb,
+        interactive: Boolean(process.stdin.isTTY && !opts.json && !opts.quiet),
+      });
+      if (guard.applied) {
+        memoryGuard = guard;
+        process.env.PING_MACOS_LIMIT_MANAGED = "1";
+        writeLog(
+          `macOS GPU memory limit raised to ${guard.gpuLimitGb} GB (${guard.osReserveGb} GB left for macOS & apps; restores to ${guard.restoreLimitMb} MB on exit)`,
+        );
+      } else if (guard.error) {
+        writeLog(`macOS GPU memory limit skipped: ${guard.error}`);
+        if (!opts.json && !opts.quiet) {
+          console.error(
+            `Note: could not raise macOS GPU memory limit (${guard.error}). Continuing with current system limit.`,
+          );
+        }
+      }
+    }
+  }
+
+  const ui = !opts.json && !opts.quiet ? new TerminalUI(process.stdout) : null;
+  ui?.start();
 
   const server = new PingServer(opts, {
     onLog: (line) => writeLog(line),
@@ -450,26 +505,35 @@ async function cmdServe(opts: ServeOptions): Promise<void> {
   });
 
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     ui?.finish();
     await server.stop();
+    if (memoryGuard) {
+      await memoryGuard.release();
+      memoryGuard = null;
+    }
     clearPidState(paths.pidFile, paths.stateFile, process.pid);
     logStream.end();
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown(0));
+  process.on("SIGTERM", () => void shutdown(0));
+  process.on("SIGHUP", () => void shutdown(0));
+  process.on("uncaughtException", (err) => {
+    writeLog(`uncaughtException: ${err.stack ?? err.message}`);
+    void shutdown(1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    writeLog(`unhandledRejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`);
+    void shutdown(1);
+  });
 
   await started.ready;
   if (server.getStatus().phase === "error") {
-    ui?.finish();
-    await server.stop();
-    clearPidState(paths.pidFile, paths.stateFile, process.pid);
-    logStream.end();
-    process.exit(1);
+    await shutdown(1);
   }
 }
 
@@ -509,7 +573,36 @@ async function waitForDaemonReady(baseUrl: string, json: boolean): Promise<void>
 async function cmdStart(opts: ServeOptions, wait: boolean): Promise<void> {
   if (!(await requireInstalledModels(opts))) return;
 
-  const { alreadyRunning, status, logFile } = await startBackgroundDaemon(opts);
+  const paths = resolvePingPaths(opts.home);
+  const saved = readSavedConfig(paths);
+  const hw = await probeHardware(paths.home);
+  const manageMacosLimit = supportsMacosWiredLimit(hw) && saved?.macosOsReserveGb !== undefined;
+
+  const { alreadyRunning, status, logFile } = await startBackgroundDaemon(
+    opts,
+    manageMacosLimit ? { PING_MACOS_LIMIT_MANAGED: "1" } : undefined,
+  );
+
+  if (!alreadyRunning && manageMacosLimit && saved?.macosOsReserveGb !== undefined) {
+    const watchdog = await startDaemonMacosMemoryWatchdog({
+      totalRamGb: hw.totalRamGb,
+      osReserveGb: saved.macosOsReserveGb,
+      daemonPid: status.pid,
+      interactive: Boolean(process.stdin.isTTY && !opts.json && !opts.quiet),
+    });
+    if (!opts.json) {
+      if (watchdog.applied) {
+        console.log(
+          `macOS GPU memory limit raised to ${watchdog.gpuLimitGb} GB (${watchdog.osReserveGb} GB left for macOS & apps; restores automatically when daemon stops or crashes).`,
+        );
+      } else if (watchdog.error) {
+        console.error(
+          `Note: could not raise macOS GPU memory limit (${watchdog.error}). Daemon continues with current system limit.`,
+        );
+      }
+    }
+  }
+
   if (opts.json && !wait) {
     console.log(JSON.stringify({ alreadyRunning, logFile, ...status }, null, 2));
     return;
@@ -566,7 +659,7 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
   if (status.activity) {
     const a = status.activity;
     console.log(`clients:   ${a.active} active, ${a.queued} queued, ${a.total} total`);
-    for (const r of a.recent.slice(0, 5)) {
+    for (const r of a.recent.slice(0, 6)) {
       const elapsed =
         r.durationMs !== undefined
           ? formatDurationMs(r.durationMs)
@@ -596,8 +689,12 @@ async function cmdStatus(opts: ServeOptions): Promise<void> {
 
 async function cmdDoctor(opts: ServeOptions): Promise<void> {
   const paths = resolvePingPaths(opts.home);
-  const hardware = await probeHardware(paths.home);
+  const rawHardware = await probeHardware(paths.home);
   const saved = readSavedConfig(paths);
+  const hardware =
+    saved?.macosOsReserveGb !== undefined
+      ? withMacosMemoryLimit(rawHardware, { osReserveGb: saved.macosOsReserveGb })
+      : rawHardware;
   const enginePref: EnginePreference =
     opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
   const { engine, device, reason } = resolveEngineAndDevice(hardware, enginePref);
@@ -610,6 +707,7 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
     home: paths.home,
     savedConfig: saved,
     hardware,
+    activeKernelWiredLimitMb: rawHardware.macosMemory?.wiredLimitMb ?? null,
     engine,
     device,
     reason,
@@ -628,6 +726,15 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
   console.log(`  cpu:         ${hardware.cpuModel} (${hardware.cpuCores} cores)`);
   console.log(`  ram:         ${hardware.totalRamGb} GB`);
   console.log(`  gpu:         ${hardware.gpu.name}${hardware.gpu.vramGb ? ` (${hardware.gpu.vramGb} GB)` : ""}`);
+  if (supportsMacosWiredLimit(rawHardware)) {
+    const liveMb = rawHardware.macosMemory?.wiredLimitMb ?? 0;
+    const cfgReserve = saved?.macosOsReserveGb;
+    const cfgDesc =
+      cfgReserve !== undefined
+        ? `${hardware.macosMemory?.gpuLimitGb} GB ping / ${cfgReserve} GB OS (${MACOS_WIRED_LIMIT_KEY}=${computeWiredLimitMb(rawHardware.totalRamGb, cfgReserve)}, applied on startup)`
+        : "macOS default (~75% GPU cap)";
+    console.log(`  gpu limit:   ${cfgDesc} [kernel now: ${liveMb === 0 ? "default" : `${liveMb} MB`}]`);
+  }
   console.log(`  disk:        ${hardware.freeDiskGb} GB free at ${paths.home}`);
   console.log(`  engine:      ${engine} (${device}) — ${reason}`);
   console.log(`  recommended: ${recPlan.model.label} [${recPlan.variant}]`);
@@ -645,8 +752,12 @@ async function cmdPull(opts: ServeOptions): Promise<void> {
   ensureDir(paths.modelsDir);
   ensureDir(paths.cacheDir);
 
-  const hardware = await probeHardware(paths.home);
+  const rawHardware = await probeHardware(paths.home);
   const saved = readSavedConfig(paths);
+  const hardware =
+    saved?.macosOsReserveGb !== undefined
+      ? withMacosMemoryLimit(rawHardware, { osReserveGb: saved.macosOsReserveGb })
+      : rawHardware;
   const enginePref: EnginePreference =
     opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
 
@@ -683,6 +794,7 @@ async function cmdPull(opts: ServeOptions): Promise<void> {
       models: nextModels,
       engine: opts.engine && opts.engine !== "auto" ? opts.engine : saved?.engine,
       idleTimeoutMin: opts.idleTimeoutMin ?? saved?.idleTimeoutMin,
+      macosOsReserveGb: saved?.macosOsReserveGb,
       savedAt: new Date().toISOString(),
     });
 
@@ -725,8 +837,12 @@ async function cmdPull(opts: ServeOptions): Promise<void> {
 
 async function cmdModels(opts: ServeOptions): Promise<void> {
   const paths = resolvePingPaths(opts.home);
-  const hardware = await probeHardware(paths.home);
+  const rawHardware = await probeHardware(paths.home);
   const saved = readSavedConfig(paths);
+  const hardware =
+    saved?.macosOsReserveGb !== undefined
+      ? withMacosMemoryLimit(rawHardware, { osReserveGb: saved.macosOsReserveGb })
+      : rawHardware;
   const enginePref: EnginePreference =
     opts.engine && opts.engine !== "auto" ? opts.engine : (saved?.engine ?? "auto");
   const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
@@ -756,7 +872,10 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
     return;
   }
 
-  console.log(`Available variants for ${hardware.gpu.name} (${hardware.totalRamGb} GB RAM, ${engine}/${device}):\n`);
+  const memNote = hardware.macosMemory?.customLimitActive
+    ? `${hardware.totalRamGb} GB RAM · ${hardware.macosMemory.gpuLimitGb} GB ping / ${hardware.macosMemory.osReserveGb} GB OS`
+    : `${hardware.totalRamGb} GB RAM`;
+  console.log(`Available variants for ${hardware.gpu.name} (${memNote}, ${engine}/${device}):\n`);
   for (const f of families) {
     const recTag = f.recommended
       ? ` (recommended${f.recommendationReason ? ` — ${f.recommendationReason}` : ""})`

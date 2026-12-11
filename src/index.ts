@@ -42,6 +42,21 @@ export {
   type ModelDiskState,
 } from "./installed.js";
 export {
+  acquireMacosMemoryGuard,
+  buildMacosMemoryPresets,
+  buildPidWatchdogScript,
+  buildPipeGuardScript,
+  computeWiredLimitMb,
+  getDefaultMacosGpuGb,
+  MACOS_WIRED_LIMIT_KEY,
+  readMacosWiredLimitMb,
+  startDaemonMacosMemoryWatchdog,
+  supportsMacosWiredLimit,
+  withMacosMemoryLimit,
+  type MacosMemoryGuard,
+  type MacosMemoryPreset,
+} from "./memory-limit.js";
+export {
   defaultPingHome,
   ensureDir,
   modelDirName,

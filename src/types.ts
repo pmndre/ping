@@ -17,6 +17,17 @@ export interface GpuInfo {
   unifiedMemory?: boolean;
 }
 
+export interface MacosMemoryInfo {
+  /** Active or configured `iogpu.wired_limit_mb` value (0 = macOS default). */
+  wiredLimitMb: number;
+  /** Effective unified GPU memory available to ping (GB). */
+  gpuLimitGb: number;
+  /** RAM left for macOS and desktop apps (GB). */
+  osReserveGb: number;
+  /** True when a custom limit above macOS's default cap is active or selected. */
+  customLimitActive: boolean;
+}
+
 export interface HardwareProfile {
   platform: NodeJS.Platform;
   arch: string;
@@ -26,6 +37,7 @@ export interface HardwareProfile {
   freeRamGb: number;
   freeDiskGb: number;
   gpu: GpuInfo;
+  macosMemory?: MacosMemoryInfo;
 }
 
 export interface ModelFamilyInfo {
@@ -110,6 +122,8 @@ export interface SavedConfig {
   models: SavedModelEntry[];
   engine?: EnginePreference;
   idleTimeoutMin?: number;
+  /** Apple Silicon only: minimum GB of unified RAM reserved for macOS & apps (undefined = macOS default). */
+  macosOsReserveGb?: number;
   savedAt: string;
 }
 

@@ -6,6 +6,12 @@ import { buildLamqLaunchSpec, ensureLamqRuntime } from "./engine-lamq.js";
 import { buildLlamaLaunchSpec, ensureLlamaRuntime } from "./engine-llama.js";
 import { probeHardware } from "./hardware.js";
 import { type InstalledModelEntry, listInstalledModels } from "./installed.js";
+import {
+  acquireMacosMemoryGuard,
+  type MacosMemoryGuard,
+  supportsMacosWiredLimit,
+  withMacosMemoryLimit,
+} from "./memory-limit.js";
 import { ensureDir, readSavedConfig, resolveModelDir, resolvePingPaths } from "./paths.js";
 import { buildPineModelsConfig } from "./pine-config.js";
 import { BackendSupervisor } from "./supervisor.js";
@@ -114,6 +120,7 @@ export class PingServer {
   private nextRequestId = 1;
   private totalRequests = 0;
   private readonly recentRequests: TrackedRequest[] = [];
+  private memoryGuard: MacosMemoryGuard | null = null;
 
   constructor(opts: ServeOptions = {}, hooks: PingServerHooks = {}) {
     this.opts = opts;
@@ -202,7 +209,7 @@ export class PingServer {
         ).length,
         queued: this.recentRequests.filter((r) => r.state === "queued").length,
         total: this.totalRequests,
-        recent: this.recentRequests.slice(0, 5).map((r) => ({ ...r })),
+        recent: this.recentRequests.slice(0, 6).map((r) => ({ ...r })),
       },
     };
   }
@@ -280,9 +287,38 @@ export class PingServer {
     ensureDir(paths.cacheDir);
 
     this.setPhase("probing");
-    this.hardware = this.hooks.probeHardware
+    let hw = this.hooks.probeHardware
       ? await this.hooks.probeHardware()
       : await probeHardware(paths.home);
+
+    // When PingServer is used programmatically (not managed by CLI), attempt a
+    // non-interactive macOS wired-limit raise if the user configured an OS reserve.
+    const saved = readSavedConfig(paths);
+    if (
+      !this.hooks.probeHardware &&
+      !process.env.PING_MACOS_LIMIT_MANAGED &&
+      saved?.macosOsReserveGb !== undefined &&
+      supportsMacosWiredLimit(hw)
+    ) {
+      const guard = await acquireMacosMemoryGuard({
+        totalRamGb: hw.totalRamGb,
+        osReserveGb: saved.macosOsReserveGb,
+        interactive: false,
+      });
+      if (guard.applied) {
+        this.memoryGuard = guard;
+        hw = withMacosMemoryLimit(hw, { osReserveGb: saved.macosOsReserveGb });
+        this.hooks.onLog?.(
+          `macOS GPU memory limit raised to ${guard.gpuLimitGb} GB (${guard.osReserveGb} GB left for macOS & apps; restores to ${guard.restoreLimitMb} MB on exit)`,
+        );
+      } else if (guard.error) {
+        this.hooks.onLog?.(
+          `macOS GPU memory limit not raised (${guard.error}); using current kernel limit`,
+        );
+      }
+    }
+
+    this.hardware = hw;
 
     const installed = this.discoverInstalled();
     if (installed.length === 0) {
@@ -1219,6 +1255,11 @@ export class PingServer {
     if (this.supervisor) {
       await this.supervisor.stop();
       this.supervisor = null;
+    }
+
+    if (this.memoryGuard) {
+      await this.memoryGuard.release();
+      this.memoryGuard = null;
     }
 
     if (this.server) {

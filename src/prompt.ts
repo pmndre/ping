@@ -4,6 +4,13 @@ import {
   resolveEngineAndDevice,
 } from "./catalog.js";
 import { getModelDiskState, type ModelDiskState } from "./installed.js";
+import {
+  buildMacosMemoryPresets,
+  MACOS_WIRED_LIMIT_KEY,
+  type MacosMemoryPreset,
+  supportsMacosWiredLimit,
+  withMacosMemoryLimit,
+} from "./memory-limit.js";
 import type { PingPaths } from "./paths.js";
 import type { EnginePreference, HardwareProfile, ModelSpec } from "./types.js";
 import { clipAnsi } from "./ui.js";
@@ -12,6 +19,8 @@ export interface SetupCommit {
   selected: ModelSpec[];
   toInstall: ModelSpec[];
   toRemove: ModelSpec[];
+  /** Apple Silicon only: minimum GB reserved for macOS & apps (undefined = macOS default). */
+  macosOsReserveGb?: number;
 }
 
 interface MultiItem {
@@ -38,30 +47,251 @@ function colors(enabled: boolean) {
   };
 }
 
+function pickInitialPresetIndex(
+  presets: MacosMemoryPreset[],
+  hardware: HardwareProfile,
+  savedOsReserveGb?: number,
+): number {
+  if (savedOsReserveGb !== undefined) {
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < presets.length; i++) {
+      const p = presets[i]!;
+      if (p.osReserveGb === undefined) continue;
+      const diff = Math.abs(p.osReserveGb - savedOsReserveGb);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    if (bestDiff <= 0.6) return bestIdx;
+  }
+
+  // If the kernel already has a custom wired limit set externally, highlight the closest preset.
+  if (hardware.macosMemory?.customLimitActive) {
+    const activeReserve = hardware.macosMemory.osReserveGb;
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < presets.length; i++) {
+      const p = presets[i]!;
+      if (p.osReserveGb === undefined) continue;
+      const diff = Math.abs(p.osReserveGb - activeReserve);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    if (bestDiff <= 0.6) return bestIdx;
+  }
+
+  return 0;
+}
+
 /**
- * Interactive single-screen multi-select manager for `pingd setup`.
+ * Step 1 (Apple Silicon only): choose how much unified RAM to reserve for macOS
+ * & apps vs unlock for ping via `sysctl iogpu.wired_limit_mb=<MB>`.
+ * Shows a live preview of how the top model recommendation shifts for each option.
+ */
+async function promptMacosMemoryLimit(opts: {
+  hardware: HardwareProfile;
+  enginePref: EnginePreference;
+  savedOsReserveGb?: number;
+  stdin: NodeJS.ReadStream;
+  stdout: NodeJS.WriteStream;
+  c: ReturnType<typeof colors>;
+}): Promise<MacosMemoryPreset | null> {
+  const { hardware, enginePref, savedOsReserveGb, stdin, stdout, c } = opts;
+  const presets = buildMacosMemoryPresets(hardware.totalRamGb);
+  if (presets.length <= 1) return presets[0] ?? null;
+
+  // Precompute top model pick for each preset so users see recommendations shift live.
+  const previewByPreset = presets.map((preset) => {
+    const simHw = withMacosMemoryLimit(hardware, { osReserveGb: preset.osReserveGb });
+    const topFamily = listFittingFamilies(simHw, enginePref)[0];
+    if (!topFamily) return "";
+    return `${topFamily.family.name} ${topFamily.recommendedVariant.shortLabel}${topFamily.recommendationReason ? ` — ${topFamily.recommendationReason}` : ""}`;
+  });
+
+  let cursor = pickInitialPresetIndex(presets, hardware, savedOsReserveGb);
+  let renderedLines = 0;
+
+  const render = (chosen?: MacosMemoryPreset) => {
+    const maxCols = Math.max(36, (stdout.columns || 80) - 1);
+    const lines: string[] = [];
+
+    if (chosen) {
+      const detail =
+        chosen.wiredLimitMb > 0
+          ? `${chosen.gpuLimitGb} GB for ping · ${chosen.osReserveGb} GB for macOS & apps (${MACOS_WIRED_LIMIT_KEY}=${chosen.wiredLimitMb})`
+          : `macOS default (~${chosen.gpuLimitGb} GB for ping · ~${Math.round((hardware.totalRamGb - chosen.gpuLimitGb) * 10) / 10} GB for macOS & apps)`;
+      lines.push(`${c.green("✓")} ${c.bold("macOS GPU memory:")} ${c.cyan(detail)}`);
+    } else {
+      lines.push(`${c.cyan("?")} ${c.bold("macOS GPU memory limit")} ${c.dim(`(${hardware.totalRamGb} GB unified RAM)`)}:`);
+
+      for (let i = 0; i < presets.length; i++) {
+        const preset = presets[i]!;
+        const active = i === cursor;
+        const pointer = active ? c.cyan("❯") : " ";
+        const label = active ? c.bold(c.cyan(preset.label)) : preset.label;
+        const currentBadge =
+          hardware.macosMemory?.wiredLimitMb &&
+          preset.wiredLimitMb > 0 &&
+          Math.abs(hardware.macosMemory.wiredLimitMb - preset.wiredLimitMb) <= 256
+            ? ` ${c.green("[active]")}`
+            : "";
+        lines.push(`  ${pointer} ${label}${currentBadge}  ${c.dim(preset.summary)}`);
+      }
+
+      const focused = presets[cursor]!;
+      const preview = previewByPreset[cursor]!;
+      lines.push("");
+      if (focused.wiredLimitMb > 0) {
+        lines.push(
+          `    ${c.dim(`At startup: sudo sysctl ${MACOS_WIRED_LIMIT_KEY}=${focused.wiredLimitMb} (resets on reboot)`)}`,
+        );
+      } else {
+        lines.push(`    ${c.dim("Keeps macOS default (~75% GPU cap); no sudo required.")}`);
+      }
+      if (preview) {
+        lines.push(`    ${c.dim("Top model pick:")} ${c.green(preview)}`);
+      }
+      lines.push(`  ${c.gray("↑/↓ move · Enter continue · Ctrl+C cancel")}`);
+    }
+
+    const clipped = lines.map((l) => clipAnsi(l, maxCols));
+    let out = "";
+    if (renderedLines > 0) {
+      out += `\x1b[${renderedLines}A\r`;
+    }
+    for (const l of clipped) {
+      out += `\x1b[2K${l}\n`;
+    }
+    out += "\x1b[J";
+    renderedLines = clipped.length;
+    stdout.write(out);
+  };
+
+  return new Promise((resolve) => {
+    const wasRaw = Boolean(stdin.isRaw);
+    if (stdin.isTTY && typeof stdin.setRawMode === "function") {
+      stdin.setRawMode(true);
+    }
+    stdin.resume();
+    stdout.write("\x1b[?25l");
+    render();
+
+    const onResize = () => render();
+    if (typeof stdout.on === "function") {
+      stdout.on("resize", onResize);
+    }
+
+    const cleanup = () => {
+      stdin.off("data", onData);
+      if (typeof stdout.off === "function") {
+        stdout.off("resize", onResize);
+      }
+      if (stdin.isTTY && typeof stdin.setRawMode === "function") {
+        stdin.setRawMode(wasRaw);
+      }
+      stdin.pause();
+      stdout.write("\x1b[?25h");
+    };
+
+    const onData = (buf: Buffer) => {
+      const key = buf.toString("utf8");
+
+      if (key === "\x03" || key === "\x1b") {
+        cleanup();
+        stdout.write("\n");
+        resolve(null);
+        return;
+      }
+
+      if (key === "\r" || key === "\n") {
+        const chosen = presets[cursor]!;
+        render(chosen);
+        cleanup();
+        resolve(chosen);
+        return;
+      }
+
+      if (key === "\x1b[A" || key === "\x1bOA" || key === "k" || key === "K") {
+        cursor = (cursor - 1 + presets.length) % presets.length;
+        render();
+        return;
+      }
+
+      if (key === "\x1b[B" || key === "\x1bOB" || key === "j" || key === "J") {
+        cursor = (cursor + 1) % presets.length;
+        render();
+        return;
+      }
+
+      if (key === "\x1b[5~" || key === "\x1b[H") {
+        cursor = 0;
+        render();
+        return;
+      }
+
+      if (key === "\x1b[6~" || key === "\x1b[F") {
+        cursor = presets.length - 1;
+        render();
+      }
+    };
+
+    stdin.on("data", onData);
+  });
+}
+
+/**
+ * Interactive setup for `pingd setup`.
  *
- * - Groups all fitting variants by model family (hardware-recommended first).
- * - Pre-checks currently installed (or partially downloaded) models; on a fresh
- *   machine with nothing installed, pre-checks the hardware-recommended variant.
- * - Space toggles selection; Enter commits (downloads newly checked models and
- *   deletes unchecked installed/partial models); Ctrl+C or Esc cancels.
+ * - On Apple Silicon macOS, first asks how much unified RAM to reserve for macOS
+ *   & apps (raising `iogpu.wired_limit_mb` at startup) and shifts model
+ *   recommendations immediately based on the selected split.
+ * - Then shows a single-screen multi-select checklist grouped by model family
+ *   (hardware-recommended first): Space toggles, Enter commits (downloading
+ *   newly checked models and removing unchecked installed/partial models).
  */
 export async function runInteractiveSetup(opts: {
   hardware: HardwareProfile;
   paths: PingPaths;
   enginePref?: EnginePreference;
+  savedOsReserveGb?: number;
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
 }): Promise<SetupCommit | null> {
-  const { hardware, paths, enginePref = "auto" } = opts;
+  const { paths, enginePref = "auto", savedOsReserveGb } = opts;
   const stdin = opts.stdin ?? process.stdin;
   const stdout = opts.stdout ?? process.stdout;
   const useColor = process.env.NO_COLOR === undefined && Boolean(stdout.isTTY);
   const c = colors(useColor);
-  const { engine, device } = resolveEngineAndDevice(hardware, enginePref);
+  const { engine, device } = resolveEngineAndDevice(opts.hardware, enginePref);
   const engineLabel = engine === "lamq" ? `LookAtMyQuant (${device})` : `llama.cpp (${device})`;
 
+  const hwBanner = `${c.bold("ping")} ${c.dim("setup")}  ${c.gray("·")}  ${opts.hardware.gpu.name} · ${opts.hardware.totalRamGb} GB RAM · ${opts.hardware.freeDiskGb} GB free · ${c.cyan(engineLabel)}`;
+  const initialCols = Math.max(36, (stdout.columns || 80) - 1);
+  stdout.write(`${clipAnsi(hwBanner, initialCols)}\n\n`);
+
+  // Step 1 (Apple Silicon only): macOS unified GPU memory ceiling.
+  let hardware = opts.hardware;
+  let macosOsReserveGb: number | undefined;
+  if (supportsMacosWiredLimit(opts.hardware)) {
+    const preset = await promptMacosMemoryLimit({
+      hardware: opts.hardware,
+      enginePref,
+      savedOsReserveGb,
+      stdin,
+      stdout,
+      c,
+    });
+    if (!preset) return null;
+    macosOsReserveGb = preset.osReserveGb;
+    hardware = withMacosMemoryLimit(opts.hardware, { osReserveGb: macosOsReserveGb });
+    stdout.write("\n");
+  }
+
+  // Step 2: multi-select model manager (recomputed with Step 1's memory split).
   const families = listFittingFamilies(hardware, enginePref);
   const items: MultiItem[] = [];
 
@@ -106,10 +336,6 @@ export async function runInteractiveSetup(opts: {
     checked.add(items[0]!.model.id);
   }
 
-  const hwBanner = `${c.bold("ping")} ${c.dim("setup")}  ${c.gray("·")}  ${hardware.gpu.name} · ${hardware.totalRamGb} GB RAM · ${hardware.freeDiskGb} GB free · ${c.cyan(engineLabel)}`;
-  const initialCols = Math.max(36, (stdout.columns || 80) - 1);
-  stdout.write(`${clipAnsi(hwBanner, initialCols)}\n\n`);
-
   let cursor = 0;
   let scrollTop = 0;
   let renderedLines = 0;
@@ -129,12 +355,12 @@ export async function runInteractiveSetup(opts: {
         toRemove.push(item.model);
       }
     }
-    return { selected, toInstall, toRemove };
+    return { selected, toInstall, toRemove, macosOsReserveGb };
   };
 
   const render = (committed?: SetupCommit) => {
     const maxCols = Math.max(36, (stdout.columns || 80) - 1);
-    const maxRows = Math.max(10, (stdout.rows || 24) - 4);
+    const maxRows = Math.max(10, (stdout.rows || 24) - 6);
     const lines: string[] = [];
 
     if (committed) {

@@ -29,10 +29,20 @@ pingd
 
 `pingd setup` checks your RAM or VRAM, GPU, and free disk space, then opens a multi-select checklist of every variant that fits your machine (hardware-recommended pick first):
 
-- **Qwen4-35B-A3B:** 35B MoE (3B active), stronger on reasoning, broad knowledge, and agentic tool use. Recommended when an all-in-RAM build fits comfortably in memory and on disk (for example, 24+ GB Apple Silicon or 16+ GB CUDA).
+- **Qwen4-35B-A3B:** 35B MoE (3B active), stronger on reasoning, broad knowledge, and agentic tool use. Recommended when an all-in-RAM build fits comfortably in memory and on disk (for example, 24+ GB Apple Silicon or 16+ GB CUDA, or 16 GB Apple Silicon with a raised GPU memory limit).
 - **Inkling-2-Mini:** 26.4B MoE (5.4B active), smaller footprint and fast drafted decode and prefill with a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA. Recommended on tighter RAM or VRAM (where Qwen4 would have to stream from SSD), low free disk space, or modest CPU-only machines.
 
 Toggle models with `Space` and press `Enter` to commit. Newly checked models download right away, and unchecking an installed or partially downloaded model removes it from disk.
+
+### macOS GPU memory limit (Apple Silicon)
+
+By default, macOS caps GPU-wired unified memory at roughly 75% of physical RAM. On Apple Silicon, `pingd setup` adds a first step where you can choose how much RAM to keep for macOS and desktop apps (or stick with the macOS default with no `sudo`):
+
+- Each preset shows the exact split (for example, on a 24 GB Mac, keeping 4 GB for macOS & apps gives `ping` 20 GB; on a 16 GB Mac, keeping 2 GB gives `ping` 14 GB).
+- Model recommendations shift right away based on the split you pick. Leaving 2 GB for macOS on a 16 GB Mac, for instance, unlocks full in-RAM `Qwen4-35B-A3B` (`11.8 GB`) instead of SSD splitting.
+- When `pingd` (or `pingd start`) launches, it applies `sudo sysctl iogpu.wired_limit_mb=<MB>` using a tiny root guard bound to the `pingd` process. When `pingd` exits, or even if it crashes or receives `SIGKILL`, the guard restores macOS's default (`0`) automatically.
+
+Linux and Windows don't have a live `sysctl` equivalent: discrete NVIDIA/AMD GPUs already dedicate 100% of their hardware VRAM, and unified-memory AMD APUs or Windows iGPUs adjust their GPU pool through kernel module parameters (`amdgpu.gttsize` / `ttm.pages_limit`) or BIOS/UEFI settings that require a reboot.
 
 Once at least one model is installed, `pingd` starts the idle scheduler at `http://127.0.0.1:7464/v1` with 0 GB loaded (if nothing is installed yet, it exits and points you to `pingd setup`). Send an OpenAI request naming any installed model and `ping` loads it on demand, keeps it warm across repeated requests, finishes any in-flight request before unloading and switching to a different model, and unloads again after 15 minutes of inactivity (configurable with `--idle-timeout`).
 

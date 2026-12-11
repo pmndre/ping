@@ -107,6 +107,7 @@ function sleep(ms: number): Promise<void> {
  */
 export async function startBackgroundDaemon(
   opts: ServeOptions = {},
+  extraEnv?: Record<string, string>,
 ): Promise<{ alreadyRunning: boolean; status: PingStatus; logFile: string }> {
   const paths = resolvePingPaths(opts.home);
   ensureDir(paths.home);
@@ -124,7 +125,7 @@ export async function startBackgroundDaemon(
       detached: true,
       stdio: ["ignore", logFd, logFd],
       windowsHide: true,
-      env: process.env,
+      env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
     });
     child.unref();
 
