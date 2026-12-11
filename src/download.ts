@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { getFreeDiskGb } from "./hardware.js";
-import type { TransferProgress } from "./types.js";
+import { PACKAGE_VERSION, type TransferProgress } from "./types.js";
 
 export interface HfTreeFile {
   path: string;
@@ -75,7 +75,7 @@ export async function sha256File(filePath: string): Promise<string> {
 
 function hfHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
-    "user-agent": "pmndre-ping/0.1.0",
+    "user-agent": `pmndre-ping/${PACKAGE_VERSION}`,
   };
   const token = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim();
   if (token) headers.authorization = `Bearer ${token}`;
@@ -135,7 +135,7 @@ export async function downloadFile(opts: DownloadFileOptions): Promise<void> {
       }
 
       const reqHeaders: Record<string, string> = {
-        "user-agent": "pmndre-ping/0.1.0",
+        "user-agent": `pmndre-ping/${PACKAGE_VERSION}`,
         ...opts.headers,
       };
       if (existingBytes > 0) {

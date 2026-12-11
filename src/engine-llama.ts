@@ -3,7 +3,7 @@ import path from "node:path";
 import { extractArchive, findFileRecursive } from "./archive.js";
 import { downloadFile } from "./download.js";
 import type { PingPaths } from "./paths.js";
-import type { BackendLaunchSpec, ExecutionPlan, HardwareProfile, TransferProgress } from "./types.js";
+import { PACKAGE_VERSION, type BackendLaunchSpec, type ExecutionPlan, type HardwareProfile, type TransferProgress } from "./types.js";
 
 /** Pinned known-good llama.cpp release with full Qwen4-35B-A3B (`qwen4exp`) support. */
 export const DEFAULT_LLAMA_TAG = "b13146";
@@ -98,7 +98,7 @@ async function fetchLlamaRelease(
 ): Promise<{ tag: string; assets: LlamaReleaseAsset[] }> {
   const url = `https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/${encodeURIComponent(tag)}`;
   const res = await fetch(url, {
-    headers: { "user-agent": "pmndre-ping/0.1.0", accept: "application/vnd.github+json" },
+    headers: { "user-agent": `pmndre-ping/${PACKAGE_VERSION}`, accept: "application/vnd.github+json" },
     signal,
   });
   if (!res.ok) {

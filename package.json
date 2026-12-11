@@ -1,6 +1,6 @@
 {
   "name": "ping",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Minimal cross-platform local AI daemon that auto-downloads and serves Inkling-2-Mini and Qwen4-35B-A3B",
   "type": "module",

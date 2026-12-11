@@ -253,4 +253,4 @@ export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_MODEL_FAMILY: ModelFamilyId = "inkling-2-mini";
 export const DEFAULT_MODEL_ID = "inkling-2-mini";
 export const DEFAULT_IDLE_TIMEOUT_MIN = 15;
-export const PACKAGE_VERSION = "0.1.0";
+export const PACKAGE_VERSION = "0.1.1";
