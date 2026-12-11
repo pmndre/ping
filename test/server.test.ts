@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { findModel } from "../src/catalog.js";
+import { isPidAlive } from "../src/daemon.js";
 import type { InstalledModelEntry } from "../src/installed.js";
 import { PingServer } from "../src/server.js";
 import type { ExecutionPlan, HardwareProfile } from "../src/types.js";
@@ -453,11 +454,17 @@ srv.listen(port, "127.0.0.1");
   assert.equal(qwen1.status, 200);
   const qwenPid = (qwen1.body.choices[0].message.content as string).split(":")[1]!;
 
-  const events = fs.readFileSync(eventLogFile, "utf8").trim().split("\n");
+  const events = fs.readFileSync(eventLogFile, "utf8").trim().split(/\r?\n/);
   const inkDoneIdx = events.indexOf("req_done:inkling-2-mini:slow");
-  const inkStopIdx = events.indexOf(`stop:inkling-2-mini:${inkPid}`);
   const qwenStartIdx = events.indexOf(`start:qwen4-35b-a3b:${qwenPid}`);
-  assert.ok(inkDoneIdx >= 0 && inkStopIdx > inkDoneIdx && qwenStartIdx > inkStopIdx);
+  if (process.platform === "win32") {
+    // Windows terminates child processes without delivering POSIX SIGTERM handlers.
+    assert.ok(inkDoneIdx >= 0 && qwenStartIdx > inkDoneIdx);
+    assert.equal(isPidAlive(Number(inkPid)), false);
+  } else {
+    const inkStopIdx = events.indexOf(`stop:inkling-2-mini:${inkPid}`);
+    assert.ok(inkDoneIdx >= 0 && inkStopIdx > inkDoneIdx && qwenStartIdx > inkStopIdx);
+  }
 
   // 5. Second request for qwen4 retains the exact same loaded process.
   const qwen2 = await chat("qwen4-35b-a3b", "retained");
