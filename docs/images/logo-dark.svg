@@ -3,7 +3,6 @@
 <rect x="280" y="280" width="240" height="240" fill="white"/>
 <rect x="0" y="280" width="240" height="240" fill="white"/>
 <path fill-rule="evenodd" clip-rule="evenodd" d="M560 0H280V240H560V520H800V0H560Z" fill="white"/>
-<rect x="920" y="0" width="240" height="240" fill="white"/>
 <rect x="920" y="280" width="240" height="240" fill="white"/>
 <rect x="920" y="560" width="240" height="240" fill="white"/>
 <rect x="1280" y="280" width="240" height="240" fill="white"/>
