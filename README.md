@@ -5,8 +5,7 @@
   </picture>
 </h1>
 
-Run a local AI scheduler with one command.
-It is compatible with any OpenAI client. Ideally pair it to [Pine](https://github.com/pmndre/pine) for full agentic usage and tool calls without cloud subscriptions or complicated local setups.
+One-command local AI scheduler. Works with any OpenAI client, and pairs with [Pine](https://github.com/pmndre/pine) for local agentic tool use with no cloud keys or manual setup.
 
 <p align="center">
   <img src="docs/images/terminal.png" alt="pingd on-demand scheduler running in macOS terminal" width="780">
@@ -14,119 +13,54 @@ It is compatible with any OpenAI client. Ideally pair it to [Pine](https://githu
 
 ## Quick start
 
-Install globally (the binary is called `pingd` so it won't shadow your system `ping`), pick the models you want, and start the scheduler:
-
 ```bash
-npm install -g @pmndre/ping
-pingd setup
-
-# Print out all configured model endpoints (copy it into your harness or ADE)
-pingd endpoints
-
-# Start scheduler
-pingd
+npm install -g @pmndre/ping   # binary is `pingd` so it won't shadow system `ping`
+pingd setup                   # pick models to download or remove
+pingd endpoints               # print Pine models.json for installed models
+pingd                         # start idle scheduler on http://127.0.0.1:7464/v1
 ```
-
-`pingd setup` checks your RAM or VRAM, GPU, and free disk space, then opens a multi-select checklist of every variant that fits your machine (hardware-recommended pick first):
-
-- **Qwen4-35B-A3B:** 35B MoE (3B active), stronger on reasoning, broad knowledge, and agentic tool use. Recommended when an all-in-RAM build fits comfortably in memory and on disk (for example, 24+ GB Apple Silicon or 16+ GB CUDA, or 16 GB Apple Silicon with a raised GPU memory limit).
-- **Inkling-2-Mini:** 26.4B MoE (5.4B active), smaller footprint and fast drafted decode and prefill with a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA. Recommended on tighter RAM or VRAM (where Qwen4 would have to stream from SSD), low free disk space, or modest CPU-only machines.
-
-Toggle models with `Space` and press `Enter` to commit. Newly checked models download right away, and unchecking an installed or partially downloaded model removes it from disk.
-
-### macOS GPU memory limit (Apple Silicon)
-
-By default, macOS caps GPU-wired unified memory at roughly 75% of physical RAM. On Apple Silicon, `pingd setup` adds a first step where you can choose how much RAM to keep for macOS and desktop apps (or stick with the macOS default with no `sudo`):
-
-- Each preset shows the exact split (for example, on a 24 GB Mac, keeping 4 GB for macOS & apps gives `ping` 20 GB; on a 16 GB Mac, keeping 2 GB gives `ping` 14 GB).
-- Model recommendations shift right away based on the split you pick. Leaving 2 GB for macOS on a 16 GB Mac, for instance, unlocks full in-RAM `Qwen4-35B-A3B` (`11.8 GB`) instead of SSD splitting.
-- When `pingd` (or `pingd start`) launches, it applies `sudo sysctl iogpu.wired_limit_mb=<MB>` using a tiny root guard bound to the `pingd` process. When `pingd` exits, or even if it crashes or receives `SIGKILL`, the guard restores macOS's default (`0`) automatically.
-
-Linux and Windows don't have a live `sysctl` equivalent: discrete NVIDIA/AMD GPUs already dedicate 100% of their hardware VRAM, and unified-memory AMD APUs or Windows iGPUs adjust their GPU pool through kernel module parameters (`amdgpu.gttsize` / `ttm.pages_limit`) or BIOS/UEFI settings that require a reboot.
-
-Once at least one model is installed, `pingd` starts the idle scheduler at `http://127.0.0.1:7464/v1` with 0 GB loaded (if nothing is installed yet, it exits and points you to `pingd setup`). Send an OpenAI request naming any installed model and `ping` loads it on demand, keeps it warm across repeated requests, finishes any in-flight request before unloading and switching to a different model, and unloads again after 15 minutes of inactivity (configurable with `--idle-timeout`).
-
-Need the Pine `models.json` config for your installed models? Run `pingd endpoints` (or fetch `GET /ping/endpoints`).
 
 ## How it works
 
-`ping` checks your CPU, RAM, GPU, and free disk space, then picks the fastest runtime:
-
-- **Apple Silicon & Linux CUDA:** sets up an isolated [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) runtime with speculative drafting (and SSD-split builds for smaller machines). Falls back to `llama.cpp` if anything goes wrong.
-- **Windows, Intel Mac, AMD & CPU:** downloads prebuilt `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp) with Unsloth Dynamic GGUF weights.
-
-Downloads resume if interrupted and verify SHA-256 hashes. Everything stays inside `~/.ping` (`%LOCALAPPDATA%\ping` on Windows).
+- **Setup (`pingd setup`):** inspects CPU, RAM/VRAM, GPU, and free disk, then opens a multi-select list of fitting builds (`Space` toggles; `Enter` downloads checked models and deletes unchecked installed or partial ones).
+  - **Qwen4-35B-A3B** (35B MoE, 3B active): stronger reasoning, knowledge, and tool use. Picked when an in-RAM build fits comfortably (24+ GB Apple Silicon, 16+ GB CUDA, or 16 GB Apple Silicon with a raised GPU limit).
+  - **Inkling-2-Mini** (26.4B MoE, 5.4B active): smaller footprint with fast drafted decode and prefill via a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA. Picked on tighter RAM/VRAM (avoids SSD splitting), low disk, or CPU-only machines.
+- **Scheduler (`pingd`):** boots idle at 0 GB loaded (exits if nothing is installed). Loads a model on the first OpenAI request, keeps it warm across calls, finishes in-flight work before swapping, and unloads after 15 min idle (`--idle-timeout`).
+- **Runtimes:** isolated [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) with speculative drafting (and SSD-split builds) on Apple Silicon and Linux CUDA (falls back to `llama.cpp`); prebuilt `llama-server` ([llama.cpp](https://github.com/ggml-org/llama.cpp)) + Unsloth Dynamic GGUFs on Windows, Intel Mac, AMD, and CPU. Downloads resume on disconnect and verify SHA-256. Data lives in `~/.ping` (`%LOCALAPPDATA%\ping` on Windows).
+- **Apple Silicon GPU limit:** macOS caps GPU-wired RAM at ~75%. `pingd setup` can reserve a fixed amount for macOS & apps (or keep the default without `sudo`), showing the split and updating recommendations live (e.g. reserving 2 GB on a 16 GB Mac unlocks in-RAM Qwen4 `11.8 GB`). On launch, `pingd` / `pingd start` applies `sudo sysctl iogpu.wired_limit_mb=<MB>` behind a process-bound root guard that restores `0` on exit, crash, or `SIGKILL`. Linux/Windows have no live equivalent: discrete GPUs already use 100% VRAM, and APU/iGPU pools require a reboot (`amdgpu.gttsize` / `ttm.pages_limit` or BIOS).
 
 ## Commands
 
 ```bash
-pingd                                   # Start the idle on-demand scheduler
+pingd                                   # Start idle on-demand scheduler
 pingd setup                             # Select models to download or remove
-pingd endpoints                         # Print Pine models.json for installed models
-pingd start --wait                      # Run the scheduler in the background
-pingd status                            # Show live scheduler status and connections
-pingd stop                              # Stop the background daemon
-pingd models                            # List variants that fit this machine
-pingd pull -m <model> --variant <name>  # Download a single variant non-interactively
-pingd rm -m <model> --variant <name>    # Remove a specific installed variant
-pingd rm --cache                        # Remove temp archives and partial downloads
-pingd rm --all                          # Delete runtime, cache, and all models
-pingd doctor                            # Inspect hardware, disk space, and installed models
-pingd logs                              # Show recent daemon logs
-
--p, --port <n>                          # Port to listen on (default: 7464)
---host <addr>                           # Bind address (default: 127.0.0.1)
---idle-timeout <minutes>                # Unload active model after N idle minutes (default: 15, 0 keeps loaded)
--m, --model <id>                        # Model for pull/rm: auto, inkling-2-mini (inkling), qwen4-35b-a3b (qwen4)
---variant <name>                        # Specific variant for pull/rm (e.g. 11.8gb, 8.9gb, 5.4gb)
---engine <kind>                         # Runtime backend: auto, lamq, or llama (default: auto)
---tier <size>                           # Size tier for pull: auto, tiny, small, medium, large (--tiny shorthand)
---router-mode <mode>                    # LAMQ split-model routing: stock, balanced, or fast
---context <tokens>                      # Context window size override
---home <dir>                            # Data directory (default: ~/.ping or %LOCALAPPDATA%\ping)
---wait                                  # Wait until ready (for start)
---offline                               # Refuse network downloads
---json                                  # Emit JSON or NDJSON output
--q, --quiet                             # Suppress interactive progress output
--n, --lines <n>                         # Number of log lines for logs (default: 60)
---cache                                 # Remove only temp archives and .part files (for rm)
---all                                   # Remove runtime, cache, and all models (for rm)
--h, --help                              # Show help
--v, --version                           # Show version
+pingd endpoints                         # Print Pine models.json (or GET /ping/endpoints)
+pingd start [--wait] | status | stop    # Manage background daemon
+pingd models | doctor | logs            # List variants, inspect hardware, or view logs
+pingd pull -m <model> --variant <name>  # Download a variant non-interactively
+pingd rm [-m <model> --variant <name>]  # Remove a variant (--cache or --all to wipe)
 ```
 
-## Embedding in an app
+**Flags:** `-p/--port <n>` (`7464`) · `--host <addr>` (`127.0.0.1`) · `--idle-timeout <min>` (`15`, `0` disables) · `-m/--model <auto|inkling|qwen4>` · `--variant <name>` · `--engine <auto|lamq|llama>` · `--tier <auto|tiny|small|medium|large>` (`--tiny`) · `--router-mode <stock|balanced|fast>` · `--context <tokens>` · `--home <dir>` · `--wait` · `--offline` · `--json` · `-q/--quiet` · `-n/--lines <n>` (`60`) · `--cache` · `--all` · `-h/--help` · `-v/--version`
 
-Bundling `ping` inside a host app like Pine? Skip the interactive picker. Run `pingd` as a managed child process or import `@pmndre/ping` straight into Node 20+ with zero runtime dependencies.
+## Embedding
 
-### Managed child process
+Zero runtime dependencies (Node 20+). Embed as a child process or import directly:
 
-1. **Inspect and install models.** Run `pingd models --json` to list what fits the machine, what's recommended, and what's installed, then install or remove models with `pingd pull -m <model> --variant <name>` and `pingd rm -m <model> --variant <name>`.
-2. **Start the scheduler.** Spawn `pingd serve --idle-timeout 15 --port <n> --json` as a managed child process so your app owns its lifecycle and cleans it up on quit. It binds immediately at 0 GB loaded and switches between installed models per request.
-3. **Stream progress and status.** Read NDJSON `PingStatus` lines from stdout, subscribe to SSE `GET /ping/events`, or poll `GET /ping/status` to watch `loading`, `ready`, `idle`, and live request `activity`.
-4. **Wire up the provider.** Fetch `GET /ping/endpoints` (or inspect `GET /v1/models` and `GET /props`) and register `http://127.0.0.1:<port>/v1` automatically.
-
-### In-process (Node / TypeScript)
-
-If your host app is already Node or TypeScript, you don't need a subprocess at all: instantiate `PingServer` directly.
+- **Subprocess:** inspect with `pingd models --json`, manage models with `pingd pull`/`rm`, run `pingd serve --idle-timeout 15 --port <n> --json`, read live status via stdout NDJSON, SSE `GET /ping/events`, or `GET /ping/status`, and wire up the provider via `GET /ping/endpoints` (or `/v1/models` + `/props`).
+- **In-process:**
 
 ```ts
 import { PingServer } from "@pmndre/ping";
 
 const server = new PingServer(
   { host: "127.0.0.1", port: 0, idleTimeoutMin: 15 },
-  {
-    onStatus: (status) => {
-      // drive active model, loading state, and client activity
-    },
-  },
+  { onStatus: (status) => { /* active model, loading state, activity */ } },
 );
-
 const { url, ready } = await server.start();
-await ready; // resolves immediately in idle state (0 GB loaded)
-// Send OpenAI requests to `${url}/v1/chat/completions` naming any installed model
+await ready; // idle at 0 GB; POST `${url}/v1/chat/completions` for any installed model
 ```
 
 ## License
 
-MIT. Model weights are Apache-2.0 (`thinkingmachines/Inkling-2-Mini` and `Qwen/Qwen4-35B-A3B`).
+MIT. Weights are Apache-2.0 (`thinkingmachines/Inkling-2-Mini`, `Qwen/Qwen4-35B-A3B`).
