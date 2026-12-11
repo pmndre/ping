@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-test/
+release/
 *.log
 .DS_Store
 .ping-test-*

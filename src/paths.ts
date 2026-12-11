@@ -5,7 +5,10 @@ import type { ModelFamilyId, ModelSpec, SavedConfig, SavedModelEntry } from "./t
 
 export interface PingPaths {
   home: string;
+  appDir: string;
+  binDir: string;
   runtimeDir: string;
+  nodeDir: string;
   uvDir: string;
   lamqDir: string;
   llamaDir: string;
@@ -32,7 +35,10 @@ export function resolvePingPaths(customHome?: string): PingPaths {
   const runtimeDir = path.join(home, "runtime");
   return {
     home,
+    appDir: path.join(home, "app"),
+    binDir: path.join(home, "bin"),
     runtimeDir,
+    nodeDir: path.join(runtimeDir, "node"),
     uvDir: path.join(runtimeDir, "uv"),
     lamqDir: path.join(runtimeDir, "lamq"),
     llamaDir: path.join(runtimeDir, "llama"),

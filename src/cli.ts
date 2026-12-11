@@ -43,6 +43,7 @@ import { buildPineModelsConfig } from "./pine-config.js";
 import { runInteractiveSetup } from "./prompt.js";
 import { clearPidState, PingServer, writePidState } from "./server.js";
 import { formatBytes, formatDurationMs, renderPlainProgress, TerminalUI } from "./ui.js";
+import { upgradePing } from "./upgrade.js";
 import {
   DEFAULT_HOST,
   DEFAULT_IDLE_TIMEOUT_MIN,
@@ -114,7 +115,6 @@ function printHelp(): void {
 
 Usage:
   pingd [command] [options]
-  npx @pmndre/ping [command] [options]
 
 Commands:
   serve         Start the idle on-demand scheduler in the foreground (default)
@@ -126,6 +126,7 @@ Commands:
   models        List models/variants that fit this machine and install status
   pull          Download a single model/variant non-interactively
   rm            Remove a model (-m/--variant), temp cache (--cache), or everything (--all)
+  upgrade       Update pingd to the latest GitHub release (reuses bundled Node)
   doctor        Inspect hardware, disk space, and installed models
   logs          Show recent daemon logs
 
@@ -145,8 +146,9 @@ Options:
   --json                  Emit machine-readable JSON / NDJSON output
   -q, --quiet             Suppress interactive progress output
   -n, --lines <n>         Number of log lines for 'logs' (default: 60)
-  --all                   Remove runtime + cache + models (for 'rm')
+  --all                   Remove inference runtimes + cache + models (for 'rm')
   --cache                 Remove only temp archives and partial .part files (for 'rm')
+  --force                 Reinstall even if already on the latest version (for 'upgrade')
   -h, --help              Show help
   -v, --version           Show version
 
@@ -156,7 +158,8 @@ Examples:
   pingd --idle-timeout 10                    Unload active model after 10 min idle
   pingd endpoints                            Print Pine models.json for installed models
   pingd pull -m qwen4 --variant 11.8gb       Download a specific variant non-interactively
-  pingd rm -m inkling --variant 5.4gb        Remove a specific installed variant`);
+  pingd rm -m inkling --variant 5.4gb        Remove a specific installed variant
+  pingd upgrade                              Update pingd to the latest release`);
 }
 
 function parseCommonOptions(rawArgs: string[]) {
@@ -182,6 +185,7 @@ function parseCommonOptions(rawArgs: string[]) {
       lines: { type: "string", short: "n" },
       all: { type: "boolean" },
       cache: { type: "boolean" },
+      force: { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -229,11 +233,13 @@ function parseCommonOptions(rawArgs: string[]) {
 
   return {
     command: positionals[0] ?? "serve",
+    targetArg: positionals[1],
     serveOpts,
     wait: Boolean(values.wait),
     lines: parseIntOpt(values.lines, "lines") ?? 60,
     all: Boolean(values.all),
     cache: Boolean(values.cache),
+    force: Boolean(values.force),
     help: Boolean(values.help),
     version: Boolean(values.version),
   };
@@ -1010,11 +1016,40 @@ async function cmdRm(opts: ServeOptions, all: boolean, cacheOnly: boolean): Prom
     await stopDaemon(opts.home, opts.port);
   }
   if (all) {
-    if (fs.existsSync(paths.home)) {
+    if (!fs.existsSync(paths.home)) {
+      console.log(`nothing to remove at ${paths.home}`);
+      return;
+    }
+    const hasManagedInstall = fs.existsSync(paths.appDir) || fs.existsSync(paths.nodeDir);
+    if (!hasManagedInstall) {
       fs.rmSync(paths.home, { recursive: true, force: true });
       console.log(`removed ${paths.home}`);
+      return;
+    }
+
+    const targets = [
+      paths.modelsDir,
+      paths.cacheDir,
+      paths.uvDir,
+      paths.lamqDir,
+      paths.llamaDir,
+      paths.configFile,
+      paths.pidFile,
+      paths.stateFile,
+      paths.logFile,
+      `${paths.logFile}.1`,
+    ];
+    let removedAnyData = false;
+    for (const target of targets) {
+      if (fs.existsSync(target)) {
+        fs.rmSync(target, { recursive: true, force: true });
+        removedAnyData = true;
+      }
+    }
+    if (removedAnyData) {
+      console.log(`removed models, cache, and inference runtimes in ${paths.home} (kept pingd install)`);
     } else {
-      console.log(`nothing to remove at ${paths.home}`);
+      console.log(`no models, cache, or inference runtimes to remove in ${paths.home}`);
     }
     return;
   }
@@ -1033,6 +1068,39 @@ async function cmdRm(opts: ServeOptions, all: boolean, cacheOnly: boolean): Prom
   }
   if (!removedAny) {
     console.log(`no cached models at ${paths.modelsDir}`);
+  }
+}
+
+async function cmdUpgrade(opts: ServeOptions, tag: string | undefined, force: boolean): Promise<void> {
+  if (opts.offline) {
+    throw new Error("Cannot upgrade while --offline is set.");
+  }
+  const result = await upgradePing({
+    home: opts.home,
+    tag,
+    force,
+  });
+  const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify({
+        ok: true,
+        ...result,
+        daemonRunning: Boolean(running),
+        daemonPid: running?.pid ?? null,
+      }),
+    );
+    return;
+  }
+
+  if (!result.updated) {
+    console.log(`ping is already up to date (v${result.currentVersion})`);
+    return;
+  }
+  console.log(`upgraded ping v${result.currentVersion} -> v${result.nextVersion}`);
+  if (running) {
+    console.log(`daemon is still running (pid ${running.pid}) — run \`pingd stop && pingd start\` to load v${result.nextVersion}`);
   }
 }
 
@@ -1080,6 +1148,9 @@ async function main(): Promise<void> {
       break;
     case "rm":
       await cmdRm(parsed.serveOpts, parsed.all, parsed.cache);
+      break;
+    case "upgrade":
+      await cmdUpgrade(parsed.serveOpts, parsed.targetArg, parsed.force);
       break;
     default:
       throw new Error(`Unknown command "${parsed.command}". Run 'pingd --help' for usage.`);

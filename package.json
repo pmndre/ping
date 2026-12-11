@@ -1,6 +1,7 @@
 {
-  "name": "@pmndre/ping",
+  "name": "ping",
   "version": "0.1.0",
+  "private": true,
   "description": "Minimal cross-platform local AI daemon that auto-downloads and serves Inkling-2-Mini and Qwen4-35B-A3B",
   "type": "module",
   "license": "MIT",
@@ -12,23 +13,6 @@
   "bugs": {
     "url": "https://github.com/pmndre/ping/issues"
   },
-  "keywords": [
-    "inkling-2-mini",
-    "qwen4",
-    "local-ai",
-    "llm",
-    "daemon",
-    "openai",
-    "lookatmyquant",
-    "llama.cpp",
-    "pine"
-  ],
-  "bin": {
-    "pingd": "dist/cli.js"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -37,11 +21,6 @@
       "import": "./dist/index.js"
     }
   },
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
   "engines": {
     "node": ">=20"
   },
@@ -49,7 +28,7 @@
     "build": "tsc -p tsconfig.json && node scripts/chmod.mjs",
     "check": "tsc -p tsconfig.test.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node scripts/run-tests.mjs",
-    "prepublishOnly": "npm run test"
+    "pack:release": "npm run build && node scripts/pack-release.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

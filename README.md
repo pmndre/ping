@@ -11,10 +11,27 @@ One-command local AI scheduler. Works with any OpenAI client, and pairs with [Pi
   <img src="docs/images/terminal.png" alt="pingd on-demand scheduler running in macOS terminal" width="780">
 </p>
 
+## Install
+
+No Node, npm, or dev tools needed. The installer fetches a private, official Node runtime into `~/.ping` (`%LOCALAPPDATA%\ping` on Windows), verifies SHA-256 checksums, and puts `pingd` on your `PATH` (named `pingd` so it doesn't shadow system `ping`).
+
+**macOS & Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pmndre/ping/main/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/pmndre/ping/main/install.ps1 | iex
+```
+
+Update anytime with `pingd upgrade` (replaces only the app bundle and reuses the cached Node runtime). To uninstall, remove `~/.local/bin/pingd` and `~/.ping` (or `%LOCALAPPDATA%\ping` on Windows).
+
 ## Quick start
 
 ```bash
-npm install -g @pmndre/ping   # binary is `pingd` so it won't shadow system `ping`
 pingd setup                   # pick models to download or remove
 pingd endpoints               # print Pine models.json for installed models
 pingd                         # start idle scheduler on http://127.0.0.1:7464/v1
@@ -26,7 +43,7 @@ pingd                         # start idle scheduler on http://127.0.0.1:7464/v1
   - **Qwen4-35B-A3B** (35B MoE, 3B active): stronger reasoning, knowledge, and tool use. Picked when an in-RAM build fits comfortably (24+ GB Apple Silicon, 16+ GB CUDA, or 16 GB Apple Silicon with a raised GPU limit).
   - **Inkling-2-Mini** (26.4B MoE, 5.4B active): smaller footprint with fast drafted decode and prefill via a 179 MB 4-bit DSpark drafter on Apple Silicon and Linux CUDA. Picked on tighter RAM/VRAM (avoids SSD splitting), low disk, or CPU-only machines.
 - **Scheduler (`pingd`):** boots idle at 0 GB loaded (exits if nothing is installed). Loads a model on the first OpenAI request, keeps it warm across calls, finishes in-flight work before swapping, and unloads after 15 min idle (`--idle-timeout`).
-- **Runtimes:** isolated [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) with speculative drafting (and SSD-split builds) on Apple Silicon and Linux CUDA (falls back to `llama.cpp`); prebuilt `llama-server` ([llama.cpp](https://github.com/ggml-org/llama.cpp)) + Unsloth Dynamic GGUFs on Windows, Intel Mac, AMD, and CPU. Downloads resume on disconnect and verify SHA-256. Data lives in `~/.ping` (`%LOCALAPPDATA%\ping` on Windows).
+- **Runtimes:** isolated [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) with speculative drafting (and SSD-split builds) on Apple Silicon and Linux CUDA (falls back to `llama.cpp`); prebuilt `llama-server` ([llama.cpp](https://github.com/ggml-org/llama.cpp)) + Unsloth Dynamic GGUFs on Windows, Intel Mac, AMD, and CPU. Downloads pull public Hugging Face repos with no account needed, resume on disconnect, and verify SHA-256. Data lives in `~/.ping` (`%LOCALAPPDATA%\ping` on Windows).
 - **Apple Silicon GPU limit:** macOS caps GPU-wired RAM at ~75%. `pingd setup` can reserve a fixed amount for macOS & apps (or keep the default without `sudo`), showing the split and updating recommendations live (e.g. reserving 2 GB on a 16 GB Mac unlocks in-RAM Qwen4 `11.8 GB`). On launch, `pingd` / `pingd start` applies `sudo sysctl iogpu.wired_limit_mb=<MB>` behind a process-bound root guard that restores `0` on exit, crash, or `SIGKILL`. Linux/Windows have no live equivalent: discrete GPUs already use 100% VRAM, and APU/iGPU pools require a reboot (`amdgpu.gttsize` / `ttm.pages_limit` or BIOS).
 
 ## Commands
@@ -39,6 +56,7 @@ pingd start [--wait] | status | stop    # Manage background daemon
 pingd models | doctor | logs            # List variants, inspect hardware, or view logs
 pingd pull -m <model> --variant <name>  # Download a variant non-interactively
 pingd rm [-m <model> --variant <name>]  # Remove a variant (--cache or --all to wipe)
+pingd upgrade [vX.Y.Z]                  # Update pingd from GitHub Releases (--force)
 
 -p, --port <n>                          # Port to listen on (default: 7464)
 --host <addr>                           # Bind address (default: 127.0.0.1)
@@ -56,20 +74,20 @@ pingd rm [-m <model> --variant <name>]  # Remove a variant (--cache or --all to 
 -q, --quiet                             # Suppress interactive progress output
 -n, --lines <n>                         # Log lines to show (default: 60)
 --cache                                 # Remove temp archives and .part files (rm)
---all                                   # Delete runtime, cache, and all models (rm)
+--all                                   # Delete runtimes, cache, and models (rm)
+--force                                 # Reinstall even if up to date (upgrade)
 -h, --help                              # Show help
 -v, --version                           # Show version
 ```
 
 ## Embedding
 
-Zero runtime dependencies (Node 20+). Embed as a child process or import directly:
+Zero runtime dependencies. Drive `pingd` as a subprocess from any language: inspect variants with `pingd models --json`, manage weights with `pingd pull`/`rm`, run `pingd serve --idle-timeout 15 --port <n> --json`, read live status via stdout NDJSON, SSE `GET /ping/events`, or `GET /ping/status`, and wire up clients via `GET /ping/endpoints` (or `/v1/models` + `/props`).
 
-- **Subprocess:** inspect with `pingd models --json`, manage models with `pingd pull`/`rm`, run `pingd serve --idle-timeout 15 --port <n> --json`, read live status via stdout NDJSON, SSE `GET /ping/events`, or `GET /ping/status`, and wire up the provider via `GET /ping/endpoints` (or `/v1/models` + `/props`).
-- **In-process:**
+For in-process Node use, clone the repo, run `npm run build`, and import `PingServer` from `./dist/index.js`:
 
 ```ts
-import { PingServer } from "@pmndre/ping";
+import { PingServer } from "./dist/index.js";
 
 const server = new PingServer(
   { host: "127.0.0.1", port: 0, idleTimeoutMin: 15 },

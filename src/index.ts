@@ -71,4 +71,16 @@ export { runInteractiveSetup, type SetupCommit } from "./prompt.js";
 export { clearPidState, PingServer, type PingServerHooks, writePidState } from "./server.js";
 export { BackendSupervisor, findFreePort, type SupervisorOptions } from "./supervisor.js";
 export { clipAnsi, formatBytes, formatEta, renderPlainProgress, renderWebDashboardHtml, TerminalUI } from "./ui.js";
+export {
+  DEFAULT_RELEASE_BASE_URL,
+  GITHUB_REPO,
+  parseSha256Sums,
+  RELEASE_ARCHIVE_NAME,
+  RELEASE_SUMS_NAME,
+  resolveManagedAppDir,
+  upgradePing,
+  type ManagedInstallInfo,
+  type UpgradeOptions,
+  type UpgradeResult,
+} from "./upgrade.js";
 export * from "./types.js";
