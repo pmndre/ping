@@ -53,13 +53,31 @@ pingd stop                              # Stop the background daemon
 pingd models                            # List variants that fit this machine
 pingd pull -m <model> --variant <name>  # Download a single variant non-interactively
 pingd rm -m <model> --variant <name>    # Remove a specific installed variant
-pingd rm --all                          # Delete all downloaded files
-pingd doctor                            # Inspect hardware and installed models
+pingd rm --cache                        # Remove temp archives and partial downloads
+pingd rm --all                          # Delete runtime, cache, and all models
+pingd doctor                            # Inspect hardware, disk space, and installed models
+pingd logs                              # Show recent daemon logs
+
+-p, --port <n>                          # Port to listen on (default: 7464)
+--host <addr>                           # Bind address (default: 127.0.0.1)
+--idle-timeout <minutes>                # Unload active model after N idle minutes (default: 15, 0 keeps loaded)
+-m, --model <id>                        # Model for pull/rm: auto, inkling-2-mini (inkling), qwen4-35b-a3b (qwen4)
+--variant <name>                        # Specific variant for pull/rm (e.g. 11.8gb, 8.9gb, 5.4gb)
+--engine <kind>                         # Runtime backend: auto, lamq, or llama (default: auto)
+--tier <size>                           # Size tier for pull: auto, tiny, small, medium, large (--tiny shorthand)
+--router-mode <mode>                    # LAMQ split-model routing: stock, balanced, or fast
+--context <tokens>                      # Context window size override
+--home <dir>                            # Data directory (default: ~/.ping or %LOCALAPPDATA%\ping)
+--wait                                  # Wait until ready (for start)
+--offline                               # Refuse network downloads
+--json                                  # Emit JSON or NDJSON output
+-q, --quiet                             # Suppress interactive progress output
+-n, --lines <n>                         # Number of log lines for logs (default: 60)
+--cache                                 # Remove only temp archives and .part files (for rm)
+--all                                   # Remove runtime, cache, and all models (for rm)
+-h, --help                              # Show help
+-v, --version                           # Show version
 ```
-
-Model shorthands: `inkling` (`inkling-2-mini`) and `qwen4` (`qwen4-35b-a3b`).
-
-Flags: `--idle-timeout <minutes>` (default `15`, `0` disables unload), `--port <n>`, `--host <addr>`, `--engine auto|lamq|llama`, `--context <tokens>`, `--json`.
 
 ## Embedding in an app
 
