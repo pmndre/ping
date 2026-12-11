@@ -71,10 +71,12 @@ test("PingServer serves Pine-compatible /v1/models, /props, /ping/status, SSE /p
     freeDiskGb: 100,
     gpu: { vendor: "apple", name: "Apple M4 Pro", vramGb: 18, unifiedMemory: true },
   };
-  const model = findModel("lamq", "tiny");
+  const model = findModel("lamq", "tiny", "qwen4-35b-a3b");
   const mockPlan: ExecutionPlan = {
+    family: "qwen4-35b-a3b",
     engine: "lamq",
     tier: "tiny",
+    variant: model.variant,
     model,
     context: 32768,
     routerMode: "stock",

@@ -1,4 +1,18 @@
-export { findModel, MODEL_CATALOG, selectPlan, supportsLamq } from "./catalog.js";
+export {
+  findModel,
+  findModelByVariant,
+  getModelFamily,
+  listFittingFamilies,
+  listFittingVariants,
+  maxComfortableRamGb,
+  MODEL_CATALOG,
+  MODEL_FAMILIES,
+  resolveEngineAndDevice,
+  selectPlan,
+  supportsLamq,
+  type FittingFamilyOption,
+  type FittingVariantOption,
+} from "./catalog.js";
 export {
   isPidAlive,
   queryRunningDaemon,
@@ -16,9 +30,18 @@ export {
   selectLlamaAssetPatterns,
 } from "./engine-llama.js";
 export { getFreeDiskGb, probeHardware } from "./hardware.js";
-export { defaultPingHome, ensureDir, modelDirName, resolveModelDir, resolvePingPaths } from "./paths.js";
+export {
+  defaultPingHome,
+  ensureDir,
+  modelDirName,
+  readSavedConfig,
+  resolveModelDir,
+  resolvePingPaths,
+  writeSavedConfig,
+} from "./paths.js";
 export { buildPineModelsConfig, type PineModelsConfigOptions, type PineModelsJson } from "./pine-config.js";
+export { runInteractiveSetup, type PickerChoice } from "./prompt.js";
 export { clearPidState, PingServer, type PingServerHooks, writePidState } from "./server.js";
 export { BackendSupervisor, findFreePort, type SupervisorOptions } from "./supervisor.js";
-export { formatBytes, formatEta, renderPlainProgress, renderWebDashboardHtml, TerminalUI } from "./ui.js";
+export { clipAnsi, formatBytes, formatEta, renderPlainProgress, renderWebDashboardHtml, TerminalUI } from "./ui.js";
 export * from "./types.js";

@@ -263,12 +263,14 @@ export async function ensureLamqRuntime(opts: {
 export function buildLamqLaunchSpec(opts: {
   lamqBin: string;
   modelDir: string;
+  drafterDir?: string;
   modelId: string;
   plan: ExecutionPlan;
   internalPort: number;
   offline?: boolean;
 }): BackendLaunchSpec {
-  const { lamqBin, modelDir, modelId, plan, internalPort, offline } = opts;
+  const { lamqBin, modelDir, drafterDir, modelId, plan, internalPort, offline } = opts;
+  const isInkling = plan.family === "inkling-2-mini";
   const args = [
     "serve",
     modelDir,
@@ -284,23 +286,41 @@ export function buildLamqLaunchSpec(opts: {
     String(plan.context),
     "--reasoning-effort",
     "medium",
-    "--temp",
-    "1.0",
-    "--top-p",
-    "0.95",
-    "--top-k",
-    "20",
-    "--prompt-cache",
-    "2",
-    "--global-kv",
-    plan.device === "cuda" ? "auto" : "q8_0",
   ];
 
-  if (plan.model.isSplit && plan.routerMode) {
-    args.push("--router-mode", plan.routerMode);
-  }
-  if (offline && !plan.model.isSplit) {
-    args.push("--no-mtp");
+  if (isInkling) {
+    // Inkling-2-Mini recommended sampling (temp 1.0, top-p 1.0, top-k 0).
+    args.push("--temp", "1.0", "--top-p", "1.0", "--top-k", "0");
+    if (drafterDir) {
+      args.push("--drafter", drafterDir);
+    }
+    if (plan.device === "mlx") {
+      // fp8 cuts KV memory in half while preserving continuous batching + zero-copy prefix cache.
+      args.push("--global-kv", "fp8");
+    }
+    if (plan.model.isSplit) {
+      args.push("--prompt-cache", "2");
+    }
+  } else {
+    // Qwen4-35B-A3B recommended sampling + prompt cache + native 3-bit MTP drafter.
+    args.push(
+      "--temp",
+      "1.0",
+      "--top-p",
+      "0.95",
+      "--top-k",
+      "20",
+      "--prompt-cache",
+      "2",
+      "--global-kv",
+      plan.device === "cuda" ? "auto" : "q8_0",
+    );
+    if (plan.model.isSplit && plan.routerMode) {
+      args.push("--router-mode", plan.routerMode);
+    }
+    if (offline && !plan.model.isSplit) {
+      args.push("--no-mtp");
+    }
   }
 
   const env: Record<string, string> = {

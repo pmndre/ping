@@ -143,3 +143,61 @@ test("downloadFile rejects corrupted SHA-256 and cleans up partial file", async 
   );
   assert.equal(fs.existsSync(dest), false);
 });
+
+test("pullHfModel supports includeFiles filtering and renameSuffix rewriting", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ping-filter-test-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const wanted = Buffer.from("wanted-gguf-bytes");
+  const ignored = Buffer.from("unused-other-quant");
+
+  const srv = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (url.pathname === "/api/models/testorg/ggufrepo/tree/main/Mainline_Support") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            type: "file",
+            path: "Mainline_Support/model-Q2.gguf_file",
+            size: wanted.length,
+            lfs: { oid: sha256Buf(wanted), size: wanted.length },
+          },
+          {
+            type: "file",
+            path: "Mainline_Support/model-Q4.gguf_file",
+            size: ignored.length,
+            lfs: { oid: sha256Buf(ignored), size: ignored.length },
+          },
+        ]),
+      );
+      return;
+    }
+    if (url.pathname === "/testorg/ggufrepo/resolve/main/Mainline_Support/model-Q2.gguf_file") {
+      res.writeHead(200, { "content-length": wanted.length });
+      res.end(wanted);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => srv.close());
+  const port = (srv.address() as { port: number }).port;
+
+  const modelDir = path.join(tmpDir, "inkling");
+  const res = await pullHfModel({
+    repo: "testorg/ggufrepo",
+    subpath: "Mainline_Support",
+    includeFiles: ["model-Q2.gguf_file"],
+    renameSuffix: [".gguf_file", ".gguf"],
+    destDir: modelDir,
+    hfBaseUrl: `http://127.0.0.1:${port}`,
+  });
+
+  assert.equal(res.files.length, 1);
+  assert.equal(fs.existsSync(path.join(modelDir, "model-Q2.gguf")), true);
+  assert.equal(fs.existsSync(path.join(modelDir, "model-Q4.gguf")), false);
+  assert.equal(isModelCached(modelDir), true);
+});

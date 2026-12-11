@@ -210,6 +210,7 @@ export function buildLlamaLaunchSpec(opts: {
     : findFileRecursive(modelDir, [".gguf"]) ?? modelDir;
 
   const useGpu = plan.device !== "cpu";
+  const isInkling = plan.family === "inkling-2-mini";
   const args = [
     "--model",
     modelPath,
@@ -226,8 +227,11 @@ export function buildLlamaLaunchSpec(opts: {
     "mmap",
     "--lazy-mode",
     "on",
-    "-ot",
-    "per_layer_token_embd=CPU",
+  ];
+  if (!isInkling) {
+    args.push("-ot", "per_layer_token_embd=CPU");
+  }
+  args.push(
     "-ngl",
     useGpu ? "99" : "0",
     "-c",
@@ -237,12 +241,12 @@ export function buildLlamaLaunchSpec(opts: {
     "--temp",
     "1.0",
     "--top-p",
-    "0.95",
+    isInkling ? "1.0" : "0.95",
     "--top-k",
-    "20",
+    isInkling ? "0" : "20",
     "--min-p",
     "0.0",
-  ];
+  );
 
   const env: Record<string, string> = {};
   // Known llama.cpp Vulkan stability workaround for AMD RDNA3/Strix Halo on Qwen4 (`qwen4exp`).

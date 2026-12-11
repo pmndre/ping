@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { SavedConfig } from "./types.js";
 
 export interface PingPaths {
   home: string;
@@ -10,6 +11,7 @@ export interface PingPaths {
   llamaDir: string;
   modelsDir: string;
   cacheDir: string;
+  configFile: string;
   pidFile: string;
   stateFile: string;
   logFile: string;
@@ -36,6 +38,7 @@ export function resolvePingPaths(customHome?: string): PingPaths {
     llamaDir: path.join(runtimeDir, "llama"),
     modelsDir: path.join(home, "models"),
     cacheDir: path.join(home, "cache"),
+    configFile: path.join(home, "config.json"),
     pidFile: path.join(home, "ping.pid"),
     stateFile: path.join(home, "state.json"),
     logFile: path.join(home, "ping.log"),
@@ -46,11 +49,43 @@ export function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-export function modelDirName(repo: string, subpath?: string): string {
+export function modelDirName(repo: string, subpath?: string, variant?: string): string {
   const base = repo.replace(/[^A-Za-z0-9._-]+/g, "__");
-  return subpath ? `${base}__${subpath.replace(/[^A-Za-z0-9._-]+/g, "_")}` : base;
+  const suffix = subpath
+    ? variant
+      ? `${subpath}__${variant}`
+      : subpath
+    : undefined;
+  return suffix ? `${base}__${suffix.replace(/[^A-Za-z0-9._-]+/g, "_")}` : base;
 }
 
-export function resolveModelDir(paths: PingPaths, repo: string, subpath?: string): string {
-  return path.join(paths.modelsDir, modelDirName(repo, subpath));
+export function resolveModelDir(
+  paths: PingPaths,
+  repo: string,
+  subpath?: string,
+  variant?: string,
+): string {
+  return path.join(paths.modelsDir, modelDirName(repo, subpath, variant));
+}
+
+export function readSavedConfig(paths: PingPaths): SavedConfig | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(paths.configFile, "utf8")) as SavedConfig;
+    if (
+      raw &&
+      (raw.model === "inkling-2-mini" || raw.model === "qwen4-35b-a3b") &&
+      typeof raw.variant === "string" &&
+      raw.variant.length > 0
+    ) {
+      return raw;
+    }
+  } catch {}
+  return null;
+}
+
+export function writeSavedConfig(paths: PingPaths, config: SavedConfig): void {
+  ensureDir(paths.home);
+  const tmp = `${paths.configFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n");
+  fs.renameSync(tmp, paths.configFile);
 }

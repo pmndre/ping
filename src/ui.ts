@@ -223,6 +223,7 @@ export class TerminalUI {
     engine: string;
     device: string;
     repo: string;
+    modelId?: string;
     progress: TransferProgress;
     done?: boolean;
   }): void {
@@ -235,7 +236,7 @@ export class TerminalUI {
       host: "127.0.0.1",
       port: 7464,
       url: "local cache",
-      modelId: "qwen4-35b-a3b",
+      modelId: opts.modelId ?? "inkling-2-mini",
       engine: opts.engine as PingStatus["engine"],
       device: opts.device as PingStatus["device"],
       repo: opts.repo,
@@ -286,8 +287,8 @@ export class TerminalUI {
         : `llama.cpp (${status.device})`
       : "selecting runtime...";
     const modelText = status.label
-      ? `${status.label}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}`
-      : "selecting Qwen4-35B-A3B tier...";
+      ? `${status.label}${status.drafter ? " + drafter" : ""}${status.peakRamGb ? ` (~${status.peakRamGb} GB RAM)` : ""}`
+      : "selecting model...";
     const serveText = status.phase === "ready"
       ? `${c.green(`${status.url}/v1`)}  ${c.dim(`model: ${status.modelId}`)}`
       : status.phase === "idle"
@@ -359,7 +360,7 @@ export class TerminalUI {
         lines.push(`  ${c.gray(jsonLine)}`);
       }
       lines.push("");
-      lines.push(`  ${c.dim("Dashboard:")} ${c.cyan(status.url)}  ${c.dim("·  Ctrl+C to stop")}`);
+      lines.push(`  ${c.dim("Dashboard:")} ${c.cyan(status.url)}  ${c.dim("·  pingd setup to switch model  ·  Ctrl+C to stop")}`);
     }
 
     // Clip every line strictly to maxCols so nothing can ever soft-wrap and break cursor math.
@@ -401,7 +402,7 @@ export function renderWebDashboardHtml(): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ping — local Qwen4-35B-A3B</title>
+<title>ping — local AI</title>
 <style>
   :root { color-scheme: dark; --bg: #0c0e13; --card: #141821; --border: #242a38; --fg: #e8ecf4; --muted: #8b95a8; --accent: #38bdf8; --ok: #34d399; --warn: #fbbf24; --err: #f87171; }
   * { box-sizing: border-box; }
@@ -473,7 +474,7 @@ export function renderWebDashboardHtml(): string {
     return (b / 1024 ** i).toFixed(i >= 3 ? 2 : 1) + " " + u[i];
   };
   let apiUrl = location.origin + "/v1";
-  let modelId = "qwen4-35b-a3b";
+  let modelId = "inkling-2-mini";
   let pineConfigText = "";
 
   async function refreshPineConfig() {
@@ -492,7 +493,9 @@ export function renderWebDashboardHtml(): string {
     $("dot").className = "dot " + (s.ready ? (s.phase === "idle" ? "idle" : "ready") : s.phase === "error" ? "error" : "");
     $("phase").textContent = s.phase;
     $("url").textContent = apiUrl;
-    $("model").textContent = s.label ? s.modelId + " (" + s.label + ")" : s.modelId;
+    $("model").textContent = s.label
+      ? s.modelId + " (" + s.label + (s.drafter ? " + drafter" : "") + ")"
+      : s.modelId;
     $("engine").textContent = s.engine ? s.engine + " / " + s.device + (s.context ? " · ctx " + s.context : "") : "detecting...";
     $("hw").textContent = s.hardware ? s.hardware.gpu.name + " · " + s.hardware.totalRamGb + " GB RAM" : "probing...";
     $("mem").textContent = s.peakRamGb ? "~" + s.peakRamGb + " GB RAM · ~" + s.diskGb + " GB disk" : "—";

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { selectPlan } from "../src/catalog.js";
+import { listFittingFamilies, listFittingVariants, selectPlan } from "../src/catalog.js";
+import { buildLamqLaunchSpec } from "../src/engine-lamq.js";
 import { buildLlamaLaunchSpec, selectLlamaAssetPatterns } from "../src/engine-llama.js";
 import type { HardwareProfile } from "../src/types.js";
 
@@ -18,61 +19,99 @@ function hw(overrides: Partial<HardwareProfile>): HardwareProfile {
   };
 }
 
-test("8 GB and 16 GB Apple Silicon Macs auto-select LAMQ 3.5 GB split", () => {
-  for (const ram of [8, 16]) {
-    const plan = selectPlan({ hardware: hw({ totalRamGb: ram }) });
-    assert.equal(plan.engine, "lamq");
-    assert.equal(plan.device, "mlx");
-    assert.equal(plan.tier, "tiny");
-    assert.equal(plan.model.peakRamGb, 3.5);
-    assert.equal(plan.routerMode, "stock");
-    assert.equal(plan.allowFallback, true);
-  }
+test("Inkling-2-Mini (drafted) is the #1 recommended default across Mac RAM tiers", () => {
+  const mac8 = selectPlan({ hardware: hw({ totalRamGb: 8 }) });
+  assert.equal(mac8.family, "inkling-2-mini");
+  assert.equal(mac8.engine, "lamq");
+  assert.equal(mac8.device, "mlx");
+  assert.equal(mac8.variant, "3.9gb");
+  assert.ok(mac8.model.drafterRepo);
+  assert.equal(mac8.allowFallback, true);
+
+  const mac16 = selectPlan({ hardware: hw({ totalRamGb: 16 }) });
+  assert.equal(mac16.family, "inkling-2-mini");
+  assert.equal(mac16.variant, "8.9gb");
+
+  const mac24 = selectPlan({ hardware: hw({ totalRamGb: 24 }) });
+  assert.equal(mac24.family, "inkling-2-mini");
+  assert.equal(mac24.variant, "8.9gb");
+
+  const mac32 = selectPlan({ hardware: hw({ totalRamGb: 32 }) });
+  assert.equal(mac32.family, "inkling-2-mini");
+  assert.equal(mac32.variant, "11.2gb");
+
+  const mac64 = selectPlan({ hardware: hw({ totalRamGb: 64 }) });
+  assert.equal(mac64.family, "inkling-2-mini");
+  assert.equal(mac64.variant, "12.8gb");
 });
 
-test("24 GB Apple Silicon Mac auto-selects LAMQ 11.8 GB and respects --tier tiny", () => {
+test("Qwen4-35B-A3B selects expected LAMQ tiers when requested explicitly", () => {
+  for (const ram of [8, 16]) {
+    const plan = selectPlan({ hardware: hw({ totalRamGb: ram }), model: "qwen4-35b-a3b" });
+    assert.equal(plan.family, "qwen4-35b-a3b");
+    assert.equal(plan.engine, "lamq");
+    assert.equal(plan.variant, "3.5-17.1gb");
+    assert.equal(plan.routerMode, "stock");
+  }
+
   const mac24 = hw({ totalRamGb: 24 });
-  const autoPlan = selectPlan({ hardware: mac24 });
-  assert.equal(autoPlan.engine, "lamq");
-  assert.equal(autoPlan.tier, "medium");
-  assert.equal(autoPlan.model.peakRamGb, 11.8);
+  const autoPlan = selectPlan({ hardware: mac24, model: "qwen4-35b-a3b" });
+  assert.equal(autoPlan.variant, "11.8gb");
   assert.equal(autoPlan.routerMode, undefined);
 
-  const tinyPlan = selectPlan({ hardware: mac24, tier: "tiny", routerMode: "fast" });
-  assert.equal(tinyPlan.tier, "tiny");
+  const tinyPlan = selectPlan({ hardware: mac24, model: "qwen4-35b-a3b", tier: "tiny", routerMode: "fast" });
+  assert.equal(tinyPlan.variant, "3.5-17.1gb");
   assert.equal(tinyPlan.routerMode, "fast");
+
+  const mac64 = selectPlan({ hardware: hw({ totalRamGb: 64 }), model: "qwen4-35b-a3b" });
+  assert.equal(mac64.variant, "14.0gb");
 });
 
-test("64 GB Apple Silicon Mac auto-selects LAMQ 14.0 GB", () => {
-  const plan = selectPlan({ hardware: hw({ totalRamGb: 64 }) });
-  assert.equal(plan.engine, "lamq");
-  assert.equal(plan.tier, "large");
-  assert.equal(plan.model.peakRamGb, 14.0);
+test("listFittingFamilies and listFittingVariants place recommended first and filter by RAM", () => {
+  const mac8 = hw({ totalRamGb: 8 });
+  const mac24 = hw({ totalRamGb: 24 });
+
+  const families24 = listFittingFamilies(mac24);
+  assert.equal(families24.length, 2);
+  assert.equal(families24[0]!.family.id, "inkling-2-mini");
+  assert.equal(families24[0]!.recommended, true);
+  assert.equal(families24[1]!.family.id, "qwen4-35b-a3b");
+  assert.equal(families24[1]!.recommended, false);
+
+  const variants8 = listFittingVariants(mac8, "inkling-2-mini");
+  assert.equal(variants8[0]!.recommended, true);
+  assert.equal(variants8[0]!.model.variant, "3.9gb");
+  // 12.8 GB build should NOT fit on an 8 GB Mac.
+  assert.equal(variants8.some((v) => v.model.variant === "12.8gb"), false);
+
+  const variants24 = listFittingVariants(mac24, "inkling-2-mini");
+  assert.equal(variants24[0]!.recommended, true);
+  assert.equal(variants24[0]!.model.variant, "8.9gb");
+  assert.equal(variants24.length, 7); // all 7 MLX Inkling builds fit on 24 GB Mac
 });
 
-test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM", () => {
-  const gpu6 = selectPlan({
-    hardware: hw({
-      platform: "linux",
-      arch: "x64",
-      totalRamGb: 32,
-      gpu: { vendor: "nvidia", name: "RTX 3060 Laptop", vramGb: 6, cudaVersion: "12.8" },
-    }),
+test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM and omits MLX-only flash split", () => {
+  const cuda6 = hw({
+    platform: "linux",
+    arch: "x64",
+    totalRamGb: 32,
+    gpu: { vendor: "nvidia", name: "RTX 3060 Laptop", vramGb: 6, cudaVersion: "12.8" },
   });
+  const gpu6 = selectPlan({ hardware: cuda6 });
   assert.equal(gpu6.engine, "lamq");
   assert.equal(gpu6.device, "cuda");
-  assert.equal(gpu6.tier, "tiny");
+  assert.equal(gpu6.variant, "3.9gb");
 
-  const gpu12 = selectPlan({
-    hardware: hw({
-      platform: "linux",
-      arch: "x64",
-      totalRamGb: 32,
-      gpu: { vendor: "nvidia", name: "RTX 4070", vramGb: 12, cudaVersion: "12.8" },
-    }),
+  const cuda12 = hw({
+    platform: "linux",
+    arch: "x64",
+    totalRamGb: 32,
+    gpu: { vendor: "nvidia", name: "RTX 4070", vramGb: 12, cudaVersion: "12.8" },
   });
-  assert.equal(gpu12.engine, "lamq");
-  assert.equal(gpu12.tier, "small");
+  const gpu12 = selectPlan({ hardware: cuda12 });
+  assert.equal(gpu12.variant, "8.9gb");
+  const cudaVariants = listFittingVariants(cuda12, "inkling-2-mini");
+  assert.equal(cudaVariants.some((v) => v.model.variant === "3.9-5.6gb"), false);
 
   const gpu24 = selectPlan({
     hardware: hw({
@@ -82,8 +121,37 @@ test("Linux NVIDIA selects LAMQ CUDA tiered by VRAM", () => {
       gpu: { vendor: "nvidia", name: "RTX 4090", vramGb: 24, cudaVersion: "12.8" },
     }),
   });
-  assert.equal(gpu24.engine, "lamq");
-  assert.equal(gpu24.tier, "large");
+  assert.equal(gpu24.variant, "12.8gb");
+});
+
+test("buildLamqLaunchSpec configures --drafter and --global-kv fp8 for Inkling vs q8_0 for Qwen4", () => {
+  const mac24 = hw({ totalRamGb: 24 });
+  const inklingPlan = selectPlan({ hardware: mac24, model: "inkling-2-mini" });
+  const inklingLaunch = buildLamqLaunchSpec({
+    lamqBin: "/tmp/lamq",
+    modelDir: "/tmp/inkling",
+    drafterDir: "/tmp/drafter",
+    modelId: "inkling-2-mini",
+    plan: inklingPlan,
+    internalPort: 9999,
+  });
+  assert.ok(inklingLaunch.args.includes("--drafter"));
+  assert.ok(inklingLaunch.args.includes("/tmp/drafter"));
+  const kvIdx = inklingLaunch.args.indexOf("--global-kv");
+  assert.equal(inklingLaunch.args[kvIdx + 1], "fp8");
+  assert.equal(inklingLaunch.args.includes("--prompt-cache"), false);
+
+  const qwenPlan = selectPlan({ hardware: mac24, model: "qwen4-35b-a3b" });
+  const qwenLaunch = buildLamqLaunchSpec({
+    lamqBin: "/tmp/lamq",
+    modelDir: "/tmp/qwen4",
+    modelId: "qwen4-35b-a3b",
+    plan: qwenPlan,
+    internalPort: 9999,
+  });
+  const qKvIdx = qwenLaunch.args.indexOf("--global-kv");
+  assert.equal(qwenLaunch.args[qKvIdx + 1], "q8_0");
+  assert.ok(qwenLaunch.args.includes("--prompt-cache"));
 });
 
 test("Windows always auto-selects llama.cpp and rejects forced lamq", () => {
@@ -94,35 +162,47 @@ test("Windows always auto-selects llama.cpp and rejects forced lamq", () => {
     gpu: { vendor: "nvidia", name: "RTX 4080", vramGb: 16, cudaVersion: "12.4", vulkan: true },
   });
   const plan = selectPlan({ hardware: winNvidia });
+  assert.equal(plan.family, "inkling-2-mini");
   assert.equal(plan.engine, "llama");
   assert.equal(plan.device, "cuda");
-  assert.equal(plan.tier, "tiny"); // 16 GB VRAM fits tiny GGUF cleanly
+  assert.equal(plan.variant, "ud-q2_k_xl");
+  assert.deepEqual(plan.model.renameSuffix, [".gguf_file", ".gguf"]);
 
   assert.throws(() => selectPlan({ hardware: winNvidia, engine: "lamq" }), /not supported/i);
 });
 
-test("AMD Vulkan enables GGML_VK_DISABLE_COOPMAT=1 stability guard", () => {
+test("AMD Vulkan enables GGML_VK_DISABLE_COOPMAT=1 and only adds Qwen4 MoE offload for Qwen4", () => {
   const amdWin = hw({
     platform: "win32",
     arch: "x64",
     totalRamGb: 64,
     gpu: { vendor: "amd", name: "Radeon 8060S", vramGb: 32, vulkan: true },
   });
-  const plan = selectPlan({ hardware: amdWin });
-  assert.equal(plan.engine, "llama");
-  assert.equal(plan.device, "vulkan");
 
-  const launch = buildLlamaLaunchSpec({
+  const inklingPlan = selectPlan({ hardware: amdWin, model: "inkling-2-mini" });
+  const inklingLaunch = buildLlamaLaunchSpec({
     llamaBin: "C:\\ping\\llama-server.exe",
-    modelDir: "C:\\ping\\models\\qwen4",
-    modelId: "qwen4-35b-a3b",
-    plan,
+    modelDir: "C:\\ping\\models\\inkling",
+    modelId: "inkling-2-mini",
+    plan: inklingPlan,
     hardware: amdWin,
     internalPort: 9999,
   });
-  assert.equal(launch.env?.GGML_VK_DISABLE_COOPMAT, "1");
-  assert.ok(launch.args.includes("--jinja"));
-  assert.ok(launch.args.includes("per_layer_token_embd=CPU"));
+  assert.equal(inklingLaunch.env?.GGML_VK_DISABLE_COOPMAT, "1");
+  assert.ok(inklingLaunch.args.includes("--jinja"));
+  assert.equal(inklingLaunch.args.includes("per_layer_token_embd=CPU"), false);
+
+  const qwenPlan = selectPlan({ hardware: amdWin, model: "qwen4-35b-a3b" });
+  const qwenLaunch = buildLlamaLaunchSpec({
+    llamaBin: "C:\\ping\\llama-server.exe",
+    modelDir: "C:\\ping\\models\\qwen4",
+    modelId: "qwen4-35b-a3b",
+    plan: qwenPlan,
+    hardware: amdWin,
+    internalPort: 9999,
+  });
+  assert.equal(qwenLaunch.env?.GGML_VK_DISABLE_COOPMAT, "1");
+  assert.ok(qwenLaunch.args.includes("per_layer_token_embd=CPU"));
 });
 
 test("llama.cpp release asset regexes match real b13146 filenames", () => {
@@ -134,7 +214,7 @@ test("llama.cpp release asset regexes match real b13146 filenames", () => {
     "llama-b13146-bin-win-vulkan-x64.zip",
     "llama-b13146-bin-win-cpu-x64.zip",
     "llama-b13146-bin-ubuntu-cuda-12.8-x64.tar.gz",
-    "cudart-llama-b13146-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    "cudart-llama-bin-ubuntu-cuda-12.8-x64.tar.gz",
     "llama-b13146-bin-ubuntu-vulkan-x64.tar.gz",
     "llama-b13146-bin-ubuntu-x64.tar.gz",
   ];

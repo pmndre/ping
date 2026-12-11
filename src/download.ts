@@ -25,6 +25,10 @@ export interface DownloadFileOptions {
 export interface PullModelOptions {
   repo: string;
   subpath?: string;
+  /** Optional list of exact relative file names (inside subpath) to download. */
+  includeFiles?: readonly string[];
+  /** Optional suffix rewrite applied when saving locally, e.g. [".gguf_file", ".gguf"]. */
+  renameSuffix?: readonly [string, string];
   destDir: string;
   concurrency?: number;
   signal?: AbortSignal;
@@ -315,7 +319,25 @@ export async function pullHfModel(opts: PullModelOptions): Promise<{
   const concurrency = Math.max(1, opts.concurrency ?? 4);
   fs.mkdirSync(opts.destDir, { recursive: true });
 
-  const files = await listHfFiles(opts.repo, opts.subpath, hfBase, opts.signal);
+  const allFiles = await listHfFiles(opts.repo, opts.subpath, hfBase, opts.signal);
+  const includeSet = opts.includeFiles && opts.includeFiles.length > 0 ? new Set(opts.includeFiles) : null;
+  const toLocalRel = (filePath: string): string => {
+    let rel = opts.subpath && filePath.startsWith(`${opts.subpath}/`)
+      ? filePath.slice(opts.subpath.length + 1)
+      : filePath;
+    if (opts.renameSuffix && rel.endsWith(opts.renameSuffix[0])) {
+      rel = rel.slice(0, -opts.renameSuffix[0].length) + opts.renameSuffix[1];
+    }
+    return rel;
+  };
+  const files = includeSet
+    ? allFiles.filter((f) => {
+        const rawRel = opts.subpath && f.path.startsWith(`${opts.subpath}/`)
+          ? f.path.slice(opts.subpath.length + 1)
+          : f.path;
+        return includeSet.has(rawRel) || includeSet.has(path.posix.basename(rawRel));
+      })
+    : allFiles;
   if (files.length === 0) {
     throw new Error(`No downloadable files found in ${opts.repo}${opts.subpath ? `/${opts.subpath}` : ""}`);
   }
@@ -334,9 +356,7 @@ export async function pullHfModel(opts: PullModelOptions): Promise<{
   const pending: HfTreeFile[] = [];
 
   for (const f of files) {
-    const relPath = opts.subpath && f.path.startsWith(`${opts.subpath}/`)
-      ? f.path.slice(opts.subpath.length + 1)
-      : f.path;
+    const relPath = toLocalRel(f.path);
     const localPath = path.join(opts.destDir, relPath);
     const verified = nextManifest.files[relPath];
     let ok = false;
@@ -416,9 +436,7 @@ export async function pullHfModel(opts: PullModelOptions): Promise<{
       while (cursor < pending.length) {
         const idx = cursor++;
         const file = pending[idx]!;
-        const relPath = opts.subpath && file.path.startsWith(`${opts.subpath}/`)
-          ? file.path.slice(opts.subpath.length + 1)
-          : file.path;
+        const relPath = toLocalRel(file.path);
         const localPath = path.join(opts.destDir, relPath);
         const encodedPath = file.path.split("/").map(encodeURIComponent).join("/");
         const url = `${hfBase}/${opts.repo}/resolve/main/${encodedPath}`;

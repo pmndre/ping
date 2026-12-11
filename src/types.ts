@@ -1,5 +1,7 @@
 export type EngineKind = "lamq" | "llama";
 export type EnginePreference = "auto" | EngineKind;
+export type ModelFamilyId = "inkling-2-mini" | "qwen4-35b-a3b";
+export type ModelFamilyPreference = "auto" | ModelFamilyId;
 export type TierId = "tiny" | "small" | "medium" | "large";
 export type TierPreference = "auto" | TierId;
 export type RouterMode = "stock" | "balanced" | "fast";
@@ -26,40 +28,84 @@ export interface HardwareProfile {
   gpu: GpuInfo;
 }
 
+export interface ModelFamilyInfo {
+  id: ModelFamilyId;
+  name: string;
+  params: string;
+  license: string;
+  tagline: string;
+  speedNote: string;
+  reasoningNote: string;
+  drafterNote: string;
+  defaultModelId: string;
+}
+
 export interface ModelSpec {
   id: string;
+  family: ModelFamilyId;
   engine: EngineKind;
   tier: TierId;
-  /** Hugging Face repo ID, e.g. shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB */
+  /** Short variant identifier, e.g. "8.9gb", "5.4gb", "11.8gb", "3.5-17.1gb", "ud-q2_k_xl". */
+  variant: string;
+  /** Hugging Face repo ID, e.g. shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-8.9GB */
   repo: string;
   /** Optional subfolder inside the HF repo (used by GGUF repos). */
   subpath?: string;
-  /** Entry model filename inside subpath (for GGUF multi-part models, the 00001 part). */
+  /** Optional exact file list (relative to subpath) to fetch instead of the whole repo. */
+  includeFiles?: readonly string[];
+  /** Optional local filename suffix rewrite, e.g. [".gguf_file", ".gguf"]. */
+  renameSuffix?: readonly [string, string];
+  /** Entry model filename inside subpath (for GGUF models, the main or 00001 part). */
   entryFile?: string;
+  /** Optional speculative drafter HF repo ID (e.g. 179 MB 4-bit DSpark for Inkling-2-Mini). */
+  drafterRepo?: string;
+  /** Specific files to fetch from drafterRepo. */
+  drafterFiles?: readonly string[];
+  /** Approximate drafter download size in GB. */
+  drafterDiskGb?: number;
+  /** Optional device restriction for LAMQ builds (e.g. MLX-only flash splits). */
+  devices?: readonly ("mlx" | "cuda")[];
   /** Human-readable label shown in CLI / Pine UI. */
   label: string;
-  /** Approximate peak RAM/VRAM in GB. */
+  /** Short variant title shown in interactive picker, e.g. "8.9 GB". */
+  shortLabel: string;
+  /** One-line summary of this variant's tradeoff. */
+  summary: string;
+  /** Published speed / throughput numbers from LookAtMyQuant or llama.cpp. */
+  speedNote: string;
+  /** Published reasoning / coding quality numbers from LookAtMyQuant. */
+  reasoningNote: string;
+  /** Approximate peak RAM / VRAM usage in GB (including drafter if attached). */
   peakRamGb: number;
-  /** Approximate download & disk footprint in GB. */
+  /** Approximate disk footprint in GB (model weights only). */
   diskGb: number;
-  /** Whether this tier uses LAMQ flash-offload split experts. */
+  /** True for disk-streaming split checkpoints (LAMQ). */
   isSplit?: boolean;
-  /** Recommended default context length for this tier. */
+  /** Default context window length in tokens. */
   defaultContext: number;
-  /** Optional default router mode for LAMQ split models. */
+  /** Default router mode for split checkpoints. */
   defaultRouterMode?: RouterMode;
 }
 
 export interface ExecutionPlan {
+  family: ModelFamilyId;
   engine: EngineKind;
   tier: TierId;
+  variant: string;
   model: ModelSpec;
   context: number;
   routerMode?: RouterMode;
-  device: "mlx" | "cuda" | "vulkan" | "rocm" | "cpu";
+  device: "mlx" | "cuda" | "rocm" | "vulkan" | "cpu";
   reason: string;
-  /** If true and primary engine bootstrap fails, fall back to llama.cpp automatically. */
+  /** True when engine was auto-selected as LAMQ and can fall back to llama.cpp if bootstrap fails. */
   allowFallback: boolean;
+}
+
+export interface SavedConfig {
+  model: ModelFamilyId;
+  variant: string;
+  engine?: EnginePreference;
+  savedAt: string;
 }
 
 export type DaemonPhase =
@@ -97,11 +143,14 @@ export interface PingStatus {
   port: number;
   url: string;
   modelId: string;
+  family?: ModelFamilyId;
+  variant?: string;
   engine?: EngineKind;
   device?: ExecutionPlan["device"];
   tier?: TierId;
   repo?: string;
   label?: string;
+  drafter?: string;
   context?: number;
   peakRamGb?: number;
   diskGb?: number;
@@ -117,6 +166,8 @@ export interface ServeOptions {
   home?: string;
   host?: string;
   port?: number;
+  model?: ModelFamilyPreference;
+  variant?: string;
   engine?: EnginePreference;
   tier?: TierPreference;
   routerMode?: RouterMode;
@@ -125,8 +176,8 @@ export interface ServeOptions {
   idleTimeoutMin?: number;
   json?: boolean;
   quiet?: boolean;
-  /** Skip checking/downloading if files already exist locally. */
   offline?: boolean;
+  yes?: boolean;
 }
 
 export interface BackendLaunchSpec {
@@ -137,10 +188,12 @@ export interface BackendLaunchSpec {
   cwd?: string;
   internalPort: number;
   healthPath: string;
+  /** True when the backend natively serves llama.cpp-style /props. */
   hasNativeProps: boolean;
 }
 
 export const DEFAULT_PORT = 7464;
 export const DEFAULT_HOST = "127.0.0.1";
-export const DEFAULT_MODEL_ID = "qwen4-35b-a3b";
+export const DEFAULT_MODEL_FAMILY: ModelFamilyId = "inkling-2-mini";
+export const DEFAULT_MODEL_ID = "inkling-2-mini";
 export const PACKAGE_VERSION = "0.1.0";

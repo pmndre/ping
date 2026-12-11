@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import http from "node:http";
-import { selectPlan } from "./catalog.js";
+import { getModelFamily, selectPlan } from "./catalog.js";
 import { isModelCached, pullHfModel } from "./download.js";
 import { buildLamqLaunchSpec, ensureLamqRuntime } from "./engine-lamq.js";
 import { buildLlamaLaunchSpec, ensureLlamaRuntime } from "./engine-llama.js";
 import { probeHardware } from "./hardware.js";
-import { ensureDir, resolveModelDir, resolvePingPaths } from "./paths.js";
+import { ensureDir, readSavedConfig, resolveModelDir, resolvePingPaths } from "./paths.js";
 import { buildPineModelsConfig } from "./pine-config.js";
 import { BackendSupervisor } from "./supervisor.js";
 import { renderWebDashboardHtml } from "./ui.js";
@@ -61,7 +61,8 @@ export class PingServer {
   private readonly hooks: PingServerHooks;
   private readonly host: string;
   private port: number;
-  private readonly modelId: string;
+  private modelId: string;
+  private readonly explicitModelId: boolean;
   private readonly startedAt = new Date().toISOString();
   private server: http.Server | null = null;
   private supervisor: BackendSupervisor | null = null;
@@ -80,7 +81,8 @@ export class PingServer {
     this.hooks = hooks;
     this.host = opts.host ?? DEFAULT_HOST;
     this.port = opts.port ?? DEFAULT_PORT;
-    this.modelId = opts.modelId ?? DEFAULT_MODEL_ID;
+    this.explicitModelId = Boolean(opts.modelId);
+    this.modelId = opts.modelId ?? (opts.model && opts.model !== "auto" ? opts.model : DEFAULT_MODEL_ID);
   }
 
   getStatus(): PingStatus {
@@ -95,11 +97,14 @@ export class PingServer {
       port: this.port,
       url: `http://${this.host}:${this.port}`,
       modelId: this.modelId,
+      family: this.plan?.family,
+      variant: this.plan?.variant,
       engine: this.plan?.engine,
       device: this.plan?.device,
       tier: this.plan?.tier,
       repo: this.plan?.model.repo,
       label: this.plan?.model.label,
+      drafter: this.plan?.model.drafterRepo,
       context: this.plan?.context,
       peakRamGb: this.plan?.model.peakRamGb,
       diskGb: this.plan?.model.diskGb,
@@ -189,6 +194,9 @@ export class PingServer {
       });
       this.plan = prepared.plan;
       this.hardware = prepared.hardware;
+      if (!this.explicitModelId) {
+        this.modelId = getModelFamily(prepared.plan.family).defaultModelId;
+      }
       buildLaunchSpec = prepared.buildLaunchSpec;
     } else {
       const prepared = await this.prepareDefaultBackend();
@@ -229,13 +237,25 @@ export class PingServer {
     const hardware = await probeHardware(paths.home);
     this.hardware = hardware;
 
+    const saved = readSavedConfig(paths);
+    const hasExplicitSelection = Boolean(
+      (this.opts.model && this.opts.model !== "auto") ||
+      (this.opts.variant && this.opts.variant !== "auto") ||
+      (this.opts.tier && this.opts.tier !== "auto"),
+    );
+
     let plan = selectPlan({
       hardware,
-      engine: this.opts.engine,
+      model: hasExplicitSelection ? this.opts.model : (saved?.model ?? this.opts.model),
+      variant: hasExplicitSelection ? this.opts.variant : (saved?.variant ?? this.opts.variant),
+      engine: this.opts.engine && this.opts.engine !== "auto" ? this.opts.engine : (saved?.engine ?? "auto"),
       tier: this.opts.tier,
       context: this.opts.context,
       routerMode: this.opts.routerMode,
     });
+    if (!this.explicitModelId) {
+      this.modelId = getModelFamily(plan.family).defaultModelId;
+    }
     this.plan = plan;
     this.hooks.onLog?.(`hardware: ${hardware.platform}/${hardware.arch}, ${hardware.totalRamGb} GB RAM, GPU=${hardware.gpu.name}`);
     this.hooks.onLog?.(`plan: ${plan.engine} (${plan.device}) -> ${plan.model.label} [${plan.reason}]`);
@@ -259,6 +279,7 @@ export class PingServer {
         this.hooks.onLog?.(`LookAtMyQuant bootstrap failed (${msg}); falling back to llama.cpp`);
         plan = selectPlan({
           hardware,
+          model: plan.family,
           engine: "llama",
           tier: this.opts.tier,
           context: this.opts.context,
@@ -283,7 +304,12 @@ export class PingServer {
       });
     }
 
-    const modelDir = resolveModelDir(paths, plan.model.repo, plan.model.subpath);
+    const modelDir = resolveModelDir(
+      paths,
+      plan.model.repo,
+      plan.model.subpath,
+      plan.model.includeFiles ? plan.model.variant : undefined,
+    );
     const cached = isModelCached(modelDir);
 
     if (this.opts.offline && !cached) {
@@ -295,10 +321,31 @@ export class PingServer {
       await pullHfModel({
         repo: plan.model.repo,
         subpath: plan.model.subpath,
+        includeFiles: plan.model.includeFiles,
+        renameSuffix: plan.model.renameSuffix,
         destDir: modelDir,
         signal: this.abortController.signal,
         onProgress: (p) => this.setProgress(p),
       });
+    }
+
+    let drafterDir: string | undefined;
+    if (plan.engine === "lamq" && plan.model.drafterRepo) {
+      const targetDrafterDir = resolveModelDir(paths, plan.model.drafterRepo);
+      const drafterCached = isModelCached(targetDrafterDir);
+      if (!this.opts.offline) {
+        this.setPhase("downloading");
+        await pullHfModel({
+          repo: plan.model.drafterRepo,
+          includeFiles: plan.model.drafterFiles,
+          destDir: targetDrafterDir,
+          signal: this.abortController.signal,
+          onProgress: (p) => this.setProgress(p),
+        });
+        drafterDir = targetDrafterDir;
+      } else if (drafterCached) {
+        drafterDir = targetDrafterDir;
+      }
     }
 
     this.setProgress(undefined);
@@ -306,6 +353,7 @@ export class PingServer {
 
     const finalPlan = plan;
     const finalBin = runtimeBin;
+    const finalDrafterDir = drafterDir;
     const modelId = this.modelId;
 
     const buildLaunchSpec = (internalPort: number): BackendLaunchSpec => {
@@ -313,6 +361,7 @@ export class PingServer {
         return buildLamqLaunchSpec({
           lamqBin: finalBin,
           modelDir,
+          drafterDir: finalDrafterDir,
           modelId,
           plan: finalPlan,
           internalPort,
