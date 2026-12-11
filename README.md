@@ -19,6 +19,11 @@ Install globally (the binary is called `pingd` so it won't shadow your system `p
 ```bash
 npm install -g @pmndre/ping
 pingd setup
+
+# Print out all configured model endpoints (copy it into your harness or ADE)
+pingd endpoints
+
+# Start scheduler
 pingd
 ```
 
