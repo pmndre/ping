@@ -7,9 +7,11 @@ export {
   maxComfortableRamGb,
   MODEL_CATALOG,
   MODEL_FAMILIES,
+  pickRecommendedFamily,
   resolveEngineAndDevice,
   selectPlan,
   supportsLamq,
+  type FamilyRecommendation,
   type FittingFamilyOption,
   type FittingVariantOption,
 } from "./catalog.js";

@@ -67,6 +67,48 @@ Model shorthands: `inkling` (`inkling-2-mini`) and `qwen4` (`qwen4-35b-a3b`).
 
 Other flags: `--tier tiny|small|medium|large`, `--engine auto|lamq|llama`, `--yes`, `--idle-timeout <minutes>`, `--context <tokens>`, `--port <n>`, `--offline`.
 
+## Embedding in an app
+
+Bundling `ping` inside a host app like Pine? Skip the terminal picker. You can run `pingd` as a managed child process or import `@pmndre/ping` straight into Node 20+ with zero runtime dependencies.
+
+### Managed child process
+
+1. **Discover what fits.** Run `pingd models --json` to get the catalog annotated with `fits`, `recommended`, `familyRecommended`, `recommendationReason`, `cached`, `peakRamGb`, and `diskGb`, then render your own picker.
+2. **Start with the user's pick.** Spawn `pingd serve -m <model> --variant <name> --port <n> --idle-timeout <min> --json`. Explicit `--model` and `--variant` flags bypass the interactive prompt and leave `~/.ping/config.json` untouched. Keeping `pingd` as a child process means your app owns its lifecycle and cleans it up on quit (use `pingd start` and `pingd stop` instead if it should outlive your app).
+3. **Stream progress.** Read NDJSON `PingStatus` lines from stdout, subscribe to SSE `GET /ping/events`, or poll `GET /ping/status`. `phase` walks from `bootstrapping` through `downloading` and `loading` to `ready`, with live `progress` fields (`percent`, `bytesDone`, `bytesTotal`, `speedBps`, `etaSec`) and request `activity`.
+4. **Wire up the model.** Once `ready` is `true`, fetch `GET /ping/pine-config` (or inspect `GET /v1/models` and `GET /props`) and register `http://127.0.0.1:<port>/v1` automatically.
+
+### In-process (Node / TypeScript)
+
+If your host app is already Node or TypeScript, you don't even need a subprocess: instantiate `PingServer` directly.
+
+```ts
+import { listFittingFamilies, listFittingVariants, PingServer, probeHardware } from "@pmndre/ping";
+
+const hw = await probeHardware();
+const families = listFittingFamilies(hw); // hardware-recommended family first
+const variants = listFittingVariants(hw, families[0].family.id);
+
+const server = new PingServer(
+  {
+    host: "127.0.0.1",
+    port: 0,
+    model: families[0].family.id,
+    variant: variants[0].model.variant,
+    idleTimeoutMin: 15,
+  },
+  {
+    onStatus: (status) => {
+      // drive download progress, readiness, and active client display
+    },
+  },
+);
+
+const { url, ready } = await server.start();
+await ready;
+// OpenAI API is live at `${url}/v1`
+```
+
 ## License
 
 MIT. Model weights are Apache-2.0 (`thinkingmachines/Inkling-2-Mini` and `Qwen/Qwen4-35B-A3B`).

@@ -692,14 +692,18 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
   const families = listFittingFamilies(hardware, opts.engine ?? "auto");
 
   if (opts.json) {
+    const familyById = new Map(families.map((f) => [f.family.id, f]));
     const rows = MODEL_CATALOG.map((m) => {
       const dir = modelDirForSpec(paths, m);
       const fittingList = listFittingVariants(hardware, m.family, opts.engine ?? "auto");
       const match = fittingList.find((v) => v.model.id === m.id);
+      const fam = familyById.get(m.family);
       return {
         ...m,
         fits: Boolean(match),
         recommended: Boolean(match?.recommended),
+        familyRecommended: Boolean(fam?.recommended),
+        recommendationReason: fam?.recommendationReason,
         cached: isModelCached(dir),
         dir,
       };
