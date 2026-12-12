@@ -31,9 +31,12 @@ import {
   withMacosMemoryLimit,
 } from "./memory-limit.js";
 import {
+  connectHostForBind,
   ensureDir,
+  ensureSavedBindConfig,
   type PingPaths,
   readSavedConfig,
+  resolveBindConfig,
   resolveModelDir,
   resolveModelSpecDir,
   resolvePingPaths,
@@ -131,8 +134,6 @@ Commands:
   logs          Show recent daemon logs
 
 Options:
-  -p, --port <n>          Port to listen on (default: ${DEFAULT_PORT})
-  --host <addr>           Bind address (default: ${DEFAULT_HOST})
   --idle-timeout <min>    Unload active model after N idle minutes (default: ${DEFAULT_IDLE_TIMEOUT_MIN}, 0 = keep loaded)
   -m, --model <id>        Model for pull/rm: auto | inkling-2-mini (inkling) | qwen4-35b-a3b (qwen4)
   --variant <name>        Variant for pull/rm, e.g. 11.8gb, 8.9gb, 5.4gb
@@ -152,6 +153,10 @@ Options:
   -h, --help              Show help
   -v, --version           Show version
 
+Config:
+  Bind address ("host") and "port" are read from ~/.ping/config.json
+  (%LOCALAPPDATA%\\ping\\config.json on Windows; defaults: ${DEFAULT_HOST}:${DEFAULT_PORT}).
+
 Examples:
   pingd setup                                Choose models to download or remove
   pingd                                      Start the idle scheduler
@@ -167,8 +172,6 @@ function parseCommonOptions(rawArgs: string[]) {
     args: rawArgs,
     allowPositionals: true,
     options: {
-      port: { type: "string", short: "p" },
-      host: { type: "string" },
       model: { type: "string", short: "m" },
       variant: { type: "string" },
       engine: { type: "string" },
@@ -217,8 +220,6 @@ function parseCommonOptions(rawArgs: string[]) {
 
   const serveOpts: ServeOptions = {
     home: values.home,
-    host: values.host ?? DEFAULT_HOST,
-    port: parseIntOpt(values.port, "port") ?? DEFAULT_PORT,
     model,
     variant: values.variant,
     engine,
@@ -421,8 +422,10 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
     }
   }
 
-  // 3. Persist updated model list + macOS memory preference to ~/.ping/config.json.
+  // 3. Persist updated model list + bind settings + macOS memory preference to ~/.ping/config.json.
   writeSavedConfig(paths, {
+    host: saved?.host ?? DEFAULT_HOST,
+    port: saved?.port ?? DEFAULT_PORT,
     models: commit.selected.map((m) => ({ family: m.family, variant: m.variant })),
     engine: opts.engine && opts.engine !== "auto" ? opts.engine : saved?.engine,
     idleTimeoutMin: opts.idleTimeoutMin ?? saved?.idleTimeoutMin,
@@ -449,6 +452,7 @@ async function cmdServe(opts: ServeOptions): Promise<void> {
 
   const paths = resolvePingPaths(opts.home);
   ensureDir(paths.home);
+  ensureSavedBindConfig(paths);
   rotateLogIfLarge(paths.logFile);
 
   const logStream = fs.createWriteStream(paths.logFile, { flags: "a" });
@@ -627,7 +631,7 @@ async function cmdStart(opts: ServeOptions, wait: boolean): Promise<void> {
 }
 
 async function cmdStop(opts: ServeOptions): Promise<void> {
-  const res = await stopDaemon(opts.home, opts.port);
+  const res = await stopDaemon(opts.home);
   if (opts.json) {
     console.log(JSON.stringify(res));
   } else if (res.stopped) {
@@ -638,7 +642,7 @@ async function cmdStop(opts: ServeOptions): Promise<void> {
 }
 
 async function cmdStatus(opts: ServeOptions): Promise<void> {
-  const status = await queryRunningDaemon(opts.home, opts.port, opts.host);
+  const status = await queryRunningDaemon(opts.home);
   if (!status) {
     if (opts.json) console.log(JSON.stringify({ running: false }));
     else console.log("ping is not running");
@@ -697,6 +701,7 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
   const paths = resolvePingPaths(opts.home);
   const rawHardware = await probeHardware(paths.home);
   const saved = readSavedConfig(paths);
+  const bind = resolveBindConfig(paths);
   const hardware =
     saved?.macosOsReserveGb !== undefined
       ? withMacosMemoryLimit(rawHardware, { osReserveGb: saved.macosOsReserveGb })
@@ -706,11 +711,13 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
   const { engine, device, reason } = resolveEngineAndDevice(hardware, enginePref);
   const installed = listInstalledModels(paths, hardware, enginePref, opts.context);
   const recPlan = selectPlan({ hardware, engine: enginePref });
-  const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
+  const running = await queryRunningDaemon(opts.home);
 
   const report = {
     version: PACKAGE_VERSION,
     home: paths.home,
+    configFile: paths.configFile,
+    bind,
     savedConfig: saved,
     hardware,
     activeKernelWiredLimitMb: rawHardware.macosMemory?.wiredLimitMb ?? null,
@@ -742,6 +749,7 @@ async function cmdDoctor(opts: ServeOptions): Promise<void> {
     console.log(`  gpu limit:   ${cfgDesc} [kernel now: ${liveMb === 0 ? "default" : `${liveMb} MB`}]`);
   }
   console.log(`  disk:        ${hardware.freeDiskGb} GB free at ${paths.home}`);
+  console.log(`  bind:        ${bind.host}:${bind.port} (${paths.configFile})`);
   console.log(`  engine:      ${engine} (${device}) — ${reason}`);
   console.log(`  recommended: ${recPlan.model.label} [${recPlan.variant}]`);
   console.log(
@@ -797,6 +805,8 @@ async function cmdPull(opts: ServeOptions): Promise<void> {
       ? existing
       : [...existing, { family: plan.family, variant: plan.variant }];
     writeSavedConfig(paths, {
+      host: saved?.host ?? DEFAULT_HOST,
+      port: saved?.port ?? DEFAULT_PORT,
       models: nextModels,
       engine: opts.engine && opts.engine !== "auto" ? opts.engine : saved?.engine,
       idleTimeoutMin: opts.idleTimeoutMin ?? saved?.idleTimeoutMin,
@@ -916,10 +926,10 @@ async function cmdModels(opts: ServeOptions): Promise<void> {
 }
 
 async function cmdEndpoints(opts: ServeOptions): Promise<void> {
-  const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
+  const running = await queryRunningDaemon(opts.home);
   if (running && running.availableModels && running.availableModels.length > 0) {
     const cfg = buildPineModelsConfig({
-      host: running.host,
+      host: connectHostForBind(running.host),
       port: running.port,
       models: running.availableModels.map((m) => ({ id: m.id, contextWindow: m.context })),
     });
@@ -928,6 +938,7 @@ async function cmdEndpoints(opts: ServeOptions): Promise<void> {
   }
 
   const paths = resolvePingPaths(opts.home);
+  const bind = resolveBindConfig(paths);
   const hardware = await probeHardware(paths.home);
   const installed = listInstalledModels(paths, hardware, opts.engine ?? "auto", opts.context);
   if (installed.length === 0) {
@@ -937,8 +948,8 @@ async function cmdEndpoints(opts: ServeOptions): Promise<void> {
   }
 
   const cfg = buildPineModelsConfig({
-    host: opts.host,
-    port: opts.port,
+    host: connectHostForBind(bind.host),
+    port: bind.port,
     models: installed.map((m) => ({ id: m.id, contextWindow: m.context })),
   });
   console.log(JSON.stringify(cfg, null, 2));
@@ -1011,9 +1022,9 @@ async function cmdRm(opts: ServeOptions, all: boolean, cacheOnly: boolean): Prom
     return;
   }
 
-  const running = await queryRunningDaemon(opts.home, opts.port);
+  const running = await queryRunningDaemon(opts.home);
   if (running) {
-    await stopDaemon(opts.home, opts.port);
+    await stopDaemon(opts.home);
   }
   if (all) {
     if (!fs.existsSync(paths.home)) {
@@ -1080,7 +1091,7 @@ async function cmdUpgrade(opts: ServeOptions, tag: string | undefined, force: bo
     tag,
     force,
   });
-  const running = await queryRunningDaemon(opts.home, opts.port, opts.host);
+  const running = await queryRunningDaemon(opts.home);
 
   if (opts.json) {
     console.log(

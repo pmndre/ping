@@ -12,7 +12,13 @@ import {
   supportsMacosWiredLimit,
   withMacosMemoryLimit,
 } from "./memory-limit.js";
-import { ensureDir, readSavedConfig, resolveModelDir, resolvePingPaths } from "./paths.js";
+import {
+  connectHostForBind,
+  ensureDir,
+  readSavedConfig,
+  resolveModelDir,
+  resolvePingPaths,
+} from "./paths.js";
 import { buildPineModelsConfig } from "./pine-config.js";
 import { BackendSupervisor } from "./supervisor.js";
 import { renderWebDashboardHtml } from "./ui.js";
@@ -125,10 +131,11 @@ export class PingServer {
   constructor(opts: ServeOptions = {}, hooks: PingServerHooks = {}) {
     this.opts = opts;
     this.hooks = hooks;
-    this.host = opts.host ?? DEFAULT_HOST;
-    this.port = opts.port ?? DEFAULT_PORT;
 
     const saved = readSavedConfig(resolvePingPaths(opts.home));
+    this.host = opts.host ?? saved?.host ?? DEFAULT_HOST;
+    this.port = opts.port ?? saved?.port ?? DEFAULT_PORT;
+
     if (opts.idleTimeoutMs !== undefined) {
       this.idleTimeoutMs = Math.max(0, opts.idleTimeoutMs);
     } else if (opts.idleTimeoutMin !== undefined) {
@@ -181,7 +188,7 @@ export class PingServer {
       pid: process.pid,
       host: this.host,
       port: this.port,
-      url: `http://${this.host}:${this.port}`,
+      url: `http://${connectHostForBind(this.host)}:${this.port}`,
       modelId: loaded ? this.modelId : "idle",
       loaded,
       idleTimeoutMin,
@@ -274,7 +281,7 @@ export class PingServer {
     });
 
     return {
-      url: `http://${this.host}:${this.port}`,
+      url: `http://${connectHostForBind(this.host)}:${this.port}`,
       port: this.port,
       ready: this.initPromise,
     };
@@ -589,7 +596,7 @@ export class PingServer {
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const url = new URL(req.url || "/", `http://${this.host}:${this.port}`);
+    const url = new URL(req.url || "/", `http://${connectHostForBind(this.host)}:${this.port}`);
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
 
@@ -624,7 +631,7 @@ export class PingServer {
         res,
         200,
         buildPineModelsConfig({
-          host: this.host,
+          host: connectHostForBind(this.host),
           port: this.port,
           models: available.map((m) => ({ id: m.id, contextWindow: m.context })),
         }),

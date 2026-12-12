@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ModelFamilyId, ModelSpec, SavedConfig, SavedModelEntry } from "./types.js";
+import {
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  type ModelFamilyId,
+  type ModelSpec,
+  type SavedConfig,
+  type SavedModelEntry,
+} from "./types.js";
 
 export interface PingPaths {
   home: string;
@@ -90,9 +97,31 @@ function isFamilyId(val: unknown): val is ModelFamilyId {
   return val === "inkling-2-mini" || val === "qwen4-35b-a3b";
 }
 
+function parseValidHost(val: unknown): string | undefined {
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseValidPort(val: unknown): number | undefined {
+  if (typeof val !== "number" || !Number.isInteger(val)) return undefined;
+  return val >= 1 && val <= 65535 ? val : undefined;
+}
+
+/** Convert a wildcard bind address into a locally connectable host for HTTP clients. */
+export function connectHostForBind(host: string): string {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed === "0.0.0.0") return "127.0.0.1";
+  if (trimmed === "::" || trimmed === "[::]") return "[::1]";
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) return `[${trimmed}]`;
+  return trimmed;
+}
+
 export function readSavedConfig(paths: PingPaths): SavedConfig | null {
   try {
     const raw = JSON.parse(fs.readFileSync(paths.configFile, "utf8")) as {
+      host?: unknown;
+      port?: unknown;
       models?: unknown;
       model?: unknown;
       variant?: unknown;
@@ -101,14 +130,23 @@ export function readSavedConfig(paths: PingPaths): SavedConfig | null {
       macosOsReserveGb?: unknown;
       savedAt?: unknown;
     };
-    if (!raw || typeof raw !== "object") return null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 
+    const host = parseValidHost(raw.host);
+    const port = parseValidPort(raw.port);
+    const idleTimeoutMin =
+      typeof raw.idleTimeoutMin === "number" &&
+      Number.isFinite(raw.idleTimeoutMin) &&
+      raw.idleTimeoutMin >= 0
+        ? raw.idleTimeoutMin
+        : undefined;
     const macosOsReserveGb =
       typeof raw.macosOsReserveGb === "number" &&
       Number.isFinite(raw.macosOsReserveGb) &&
       raw.macosOsReserveGb >= 0
         ? raw.macosOsReserveGb
         : undefined;
+    const savedAt = typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString();
 
     if (Array.isArray(raw.models)) {
       const models: SavedModelEntry[] = [];
@@ -127,30 +165,95 @@ export function readSavedConfig(paths: PingPaths): SavedConfig | null {
         }
       }
       return {
+        host,
+        port,
         models,
         engine: raw.engine,
-        idleTimeoutMin: typeof raw.idleTimeoutMin === "number" ? raw.idleTimeoutMin : undefined,
+        idleTimeoutMin,
         macosOsReserveGb,
-        savedAt: typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString(),
+        savedAt,
       };
     }
 
     // Migrate legacy single-model config seamlessly.
     if (isFamilyId(raw.model) && typeof raw.variant === "string" && raw.variant.length > 0) {
       return {
+        host,
+        port,
         models: [{ family: raw.model, variant: raw.variant }],
         engine: raw.engine,
+        idleTimeoutMin,
         macosOsReserveGb,
-        savedAt: typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString(),
+        savedAt,
+      };
+    }
+
+    // Allow minimal user-edited config files (e.g. only `{ "host": "...", "port": ... }`).
+    if (
+      host !== undefined ||
+      port !== undefined ||
+      raw.engine !== undefined ||
+      idleTimeoutMin !== undefined ||
+      macosOsReserveGb !== undefined
+    ) {
+      return {
+        host,
+        port,
+        models: [],
+        engine: raw.engine,
+        idleTimeoutMin,
+        macosOsReserveGb,
+        savedAt,
       };
     }
   } catch {}
   return null;
 }
 
+export function resolveBindConfig(paths: PingPaths): { host: string; port: number } {
+  const saved = readSavedConfig(paths);
+  return {
+    host: saved?.host ?? DEFAULT_HOST,
+    port: saved?.port ?? DEFAULT_PORT,
+  };
+}
+
+/**
+ * Ensure `config.json` exists with explicit `host` and `port` fields so other services
+ * can reliably discover ping's bind address and port from one file.
+ */
+export function ensureSavedBindConfig(paths: PingPaths): { host: string; port: number } {
+  const saved = readSavedConfig(paths);
+  const host = saved?.host ?? DEFAULT_HOST;
+  const port = saved?.port ?? DEFAULT_PORT;
+
+  if (!saved || saved.host === undefined || saved.port === undefined) {
+    writeSavedConfig(paths, {
+      host,
+      port,
+      models: saved?.models ?? [],
+      engine: saved?.engine,
+      idleTimeoutMin: saved?.idleTimeoutMin,
+      macosOsReserveGb: saved?.macosOsReserveGb,
+      savedAt: saved?.savedAt ?? new Date().toISOString(),
+    });
+  }
+
+  return { host, port };
+}
+
 export function writeSavedConfig(paths: PingPaths, config: SavedConfig): void {
   ensureDir(paths.home);
+  const normalized: SavedConfig = {
+    host: parseValidHost(config.host) ?? DEFAULT_HOST,
+    port: parseValidPort(config.port) ?? DEFAULT_PORT,
+    models: config.models,
+    ...(config.engine !== undefined ? { engine: config.engine } : {}),
+    ...(config.idleTimeoutMin !== undefined ? { idleTimeoutMin: config.idleTimeoutMin } : {}),
+    ...(config.macosOsReserveGb !== undefined ? { macosOsReserveGb: config.macosOsReserveGb } : {}),
+    savedAt: config.savedAt,
+  };
   const tmp = `${paths.configFile}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n");
+  fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2) + "\n");
   fs.renameSync(tmp, paths.configFile);
 }

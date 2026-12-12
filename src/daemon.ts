@@ -2,8 +2,14 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureDir, resolvePingPaths } from "./paths.js";
-import { DEFAULT_HOST, DEFAULT_PORT, type PingStatus, type ServeOptions } from "./types.js";
+import {
+  connectHostForBind,
+  ensureDir,
+  ensureSavedBindConfig,
+  resolveBindConfig,
+  resolvePingPaths,
+} from "./paths.js";
+import { type PingStatus, type ServeOptions } from "./types.js";
 
 export interface SavedDaemonState {
   pid: number;
@@ -35,11 +41,12 @@ export function readDaemonState(home?: string): SavedDaemonState | null {
   try {
     const pid = Number(fs.readFileSync(paths.pidFile, "utf8").trim());
     if (Number.isInteger(pid) && pid > 0) {
+      const bind = resolveBindConfig(paths);
       return {
         pid,
-        host: DEFAULT_HOST,
-        port: DEFAULT_PORT,
-        url: `http://${DEFAULT_HOST}:${DEFAULT_PORT}`,
+        host: bind.host,
+        port: bind.port,
+        url: `http://${connectHostForBind(bind.host)}:${bind.port}`,
         modelId: "qwen4-35b-a3b",
         startedAt: "",
       };
@@ -51,14 +58,16 @@ export function readDaemonState(home?: string): SavedDaemonState | null {
 export async function queryRunningDaemon(
   home?: string,
   fallbackPort?: number,
-  fallbackHost = DEFAULT_HOST,
+  fallbackHost?: string,
 ): Promise<PingStatus | null> {
+  const paths = resolvePingPaths(home);
   const saved = readDaemonState(home);
+  const bind = resolveBindConfig(paths);
   const candidates: string[] = [];
   if (saved && isPidAlive(saved.pid)) {
     candidates.push(saved.url);
   }
-  const explicitUrl = `http://${fallbackHost}:${fallbackPort ?? DEFAULT_PORT}`;
+  const explicitUrl = `http://${connectHostForBind(fallbackHost ?? bind.host)}:${fallbackPort ?? bind.port}`;
   if (!candidates.includes(explicitUrl)) {
     candidates.push(explicitUrl);
   }
@@ -84,8 +93,6 @@ export async function queryRunningDaemon(
 function buildServeArgs(opts: ServeOptions): string[] {
   const args = ["serve"];
   if (opts.home) args.push("--home", opts.home);
-  if (opts.host) args.push("--host", opts.host);
-  if (opts.port !== undefined) args.push("--port", String(opts.port));
   if (opts.engine && opts.engine !== "auto") args.push("--engine", opts.engine);
   if (opts.routerMode) args.push("--router-mode", opts.routerMode);
   if (opts.context !== undefined) args.push("--context", String(opts.context));
@@ -111,6 +118,7 @@ export async function startBackgroundDaemon(
 ): Promise<{ alreadyRunning: boolean; status: PingStatus; logFile: string }> {
   const paths = resolvePingPaths(opts.home);
   ensureDir(paths.home);
+  const bind = ensureSavedBindConfig(paths);
 
   const existing = await queryRunningDaemon(opts.home, opts.port, opts.host);
   if (existing) {
@@ -129,8 +137,8 @@ export async function startBackgroundDaemon(
     });
     child.unref();
 
-    const targetHost = opts.host ?? DEFAULT_HOST;
-    const targetPort = opts.port ?? DEFAULT_PORT;
+    const targetHost = connectHostForBind(opts.host ?? bind.host);
+    const targetPort = opts.port ?? bind.port;
     const statusUrl = `http://${targetHost}:${targetPort}/ping/status`;
     const deadline = Date.now() + 15_000;
 

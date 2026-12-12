@@ -57,10 +57,13 @@ export {
   type MacosMemoryPreset,
 } from "./memory-limit.js";
 export {
+  connectHostForBind,
   defaultPingHome,
   ensureDir,
+  ensureSavedBindConfig,
   modelDirName,
   readSavedConfig,
+  resolveBindConfig,
   resolveModelDir,
   resolveModelSpecDir,
   resolvePingPaths,
