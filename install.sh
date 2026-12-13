@@ -274,8 +274,7 @@ main() {
   fi
   say ""
   say "Next steps:"
-  say "  pingd setup      # pick models to download"
-  say "  pingd            # start the local scheduler"
+  say "  pingd            # runs setup on first start, then starts the local scheduler"
 }
 
 main "$@"

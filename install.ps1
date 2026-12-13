@@ -218,8 +218,7 @@ try {
   }
   Write-Host ''
   Write-Host 'Next steps:'
-  Write-Host '  pingd setup      # pick models to download'
-  Write-Host '  pingd            # start the local scheduler'
+  Write-Host '  pingd            # runs setup on first start, then starts the local scheduler'
 } finally {
   if (Test-Path $TmpDir) {
     Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

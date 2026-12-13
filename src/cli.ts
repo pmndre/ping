@@ -45,6 +45,7 @@ import {
 import { buildPineModelsConfig } from "./pine-config.js";
 import { runInteractiveSetup } from "./prompt.js";
 import { clearPidState, PingServer, writePidState } from "./server.js";
+import { ensureModelsForStart, type SetupRunOutcome } from "./startup.js";
 import { formatBytes, formatDurationMs, renderPlainProgress, TerminalUI } from "./ui.js";
 import { upgradePing } from "./upgrade.js";
 import {
@@ -120,10 +121,10 @@ Usage:
   pingd [command] [options]
 
 Commands:
-  serve         Start the idle on-demand scheduler in the foreground (default)
-  setup         Select models to install or remove (downloads/deletes on commit)
+  serve         Start the idle scheduler in the foreground (default; runs setup on first start)
+  setup         Select models to install or remove (runs automatically on first start)
   endpoints     Print Pine-compatible models.json for all installed models
-  start         Start the idle scheduler as a detached background daemon
+  start         Start the idle scheduler as a background daemon (runs setup on first start)
   stop          Stop the background daemon
   status        Show live scheduler status and recent connections
   models        List models/variants that fit this machine and install status
@@ -158,8 +159,8 @@ Config:
   (%LOCALAPPDATA%\\ping\\config.json on Windows; defaults: ${DEFAULT_HOST}:${DEFAULT_PORT}).
 
 Examples:
-  pingd setup                                Choose models to download or remove
-  pingd                                      Start the idle scheduler
+  pingd                                      Start the scheduler (runs setup on first start)
+  pingd setup                                Add or remove models, or adjust the macOS GPU limit
   pingd --idle-timeout 10                    Unload active model after 10 min idle
   pingd endpoints                            Print Pine models.json for installed models
   pingd pull -m qwen4 --variant 11.8gb       Download a specific variant non-interactively
@@ -318,23 +319,30 @@ async function downloadModelWithRuntime(opts: {
   return { totalBytes: result.totalBytes + drafterBytes, destDir: result.destDir, drafterDir };
 }
 
-async function requireInstalledModels(opts: ServeOptions): Promise<boolean> {
-  const paths = resolvePingPaths(opts.home);
-  const hardware = await probeHardware(paths.home);
-  const installed = listInstalledModels(paths, hardware, opts.engine ?? "auto", opts.context);
-  if (installed.length > 0) return true;
+async function ensureModelsReady(opts: ServeOptions): Promise<boolean> {
+  const result = await ensureModelsForStart(opts, {
+    runFirstStartSetup: (setupOpts) => cmdSetup(setupOpts, { startAfter: true }),
+  });
+  if (result.action === "start") return true;
 
-  const msg = "No models installed yet. Run `pingd setup` to choose and download models (or `pingd pull`).";
-  if (opts.json) {
-    console.log(JSON.stringify({ ok: false, error: msg }));
-  } else {
-    console.error(msg);
+  if (result.error) {
+    if (opts.json) {
+      console.log(JSON.stringify({ ok: false, error: result.error }));
+    } else {
+      console.error(result.error);
+    }
   }
-  process.exitCode = 1;
+  if (result.exitCode !== 0) {
+    process.exitCode = result.exitCode;
+  }
   return false;
 }
 
-async function cmdSetup(opts: ServeOptions): Promise<void> {
+async function cmdSetup(
+  opts: ServeOptions,
+  options: { startAfter?: boolean } = {},
+): Promise<SetupRunOutcome> {
+  const startAfter = Boolean(options.startAfter);
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error(
       "pingd setup requires an interactive terminal. Use `pingd pull -m <model> --variant <name>` or `pingd rm` instead.",
@@ -359,7 +367,11 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
   });
   if (!commit) {
     console.log("Setup cancelled.");
-    return;
+    return "cancelled";
+  }
+
+  if (opts.offline && commit.toInstall.length > 0) {
+    throw new Error("Cannot download models while --offline is set.");
   }
 
   const effectiveHardware = withMacosMemoryLimit(hardware, {
@@ -435,20 +447,29 @@ async function cmdSetup(opts: ServeOptions): Promise<void> {
 
   if (effectiveHardware.macosMemory?.customLimitActive) {
     const mem = effectiveHardware.macosMemory;
+    const timingNote = startAfter
+      ? "applying now and restoring automatically on exit"
+      : "applied on `pingd` startup and restored automatically on exit";
     console.log(
-      `macOS GPU limit configured: ${mem.gpuLimitGb} GB for ping · ${mem.osReserveGb} GB for macOS & apps (${MACOS_WIRED_LIMIT_KEY}=${mem.wiredLimitMb}; applied on \`pingd\` startup and restored automatically on exit).`,
+      `macOS GPU limit configured: ${mem.gpuLimitGb} GB for ping · ${mem.osReserveGb} GB for macOS & apps (${MACOS_WIRED_LIMIT_KEY}=${mem.wiredLimitMb}; ${timingNote}).`,
     );
   }
 
   if (commit.selected.length === 0) {
-    console.log("No models installed. Run `pingd setup` again whenever you want to add one.");
+    console.log("No models installed. Run `pingd` or `pingd setup` whenever you want to add one.");
+    return "empty";
+  }
+
+  if (startAfter) {
+    console.log("");
   } else {
     console.log("Ready. Run `pingd` to start the scheduler, and `pingd endpoints` for the JSON config.");
   }
+  return "ready";
 }
 
 async function cmdServe(opts: ServeOptions): Promise<void> {
-  if (!(await requireInstalledModels(opts))) return;
+  if (!(await ensureModelsReady(opts))) return;
 
   const paths = resolvePingPaths(opts.home);
   ensureDir(paths.home);
@@ -581,7 +602,7 @@ async function waitForDaemonReady(baseUrl: string, json: boolean): Promise<void>
 }
 
 async function cmdStart(opts: ServeOptions, wait: boolean): Promise<void> {
-  if (!(await requireInstalledModels(opts))) return;
+  if (!(await ensureModelsReady(opts))) return;
 
   const paths = resolvePingPaths(opts.home);
   const saved = readSavedConfig(paths);

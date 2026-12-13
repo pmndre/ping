@@ -72,6 +72,12 @@ export {
 export { buildPineModelsConfig, type PineModelsConfigOptions, type PineModelsJson } from "./pine-config.js";
 export { runInteractiveSetup, type SetupCommit } from "./prompt.js";
 export { clearPidState, PingServer, type PingServerHooks, writePidState } from "./server.js";
+export {
+  ensureModelsForStart,
+  type EnsureModelsDeps,
+  type EnsureModelsResult,
+  type SetupRunOutcome,
+} from "./startup.js";
 export { BackendSupervisor, findFreePort, type SupervisorOptions } from "./supervisor.js";
 export { clipAnsi, formatBytes, formatEta, renderPlainProgress, renderWebDashboardHtml, TerminalUI } from "./ui.js";
 export {
